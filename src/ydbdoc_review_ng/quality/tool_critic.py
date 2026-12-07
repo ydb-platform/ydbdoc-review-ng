@@ -8,6 +8,7 @@ from typing import Any
 
 from ydbdoc_review_ng.domain import ModelRole
 from ydbdoc_review_ng.models import ModelCallResult, ModelRequest, ModelToolCall
+from ydbdoc_review_ng.models.types import AttemptError
 from ydbdoc_review_ng.quality.tool_loop import (
     CRITIC_TOOLS,
     CriticToolLoop,
@@ -17,7 +18,6 @@ from ydbdoc_review_ng.quality.tool_loop import (
     ToolLoopResult,
 )
 from ydbdoc_review_ng.quality.workspace import CriticWorkspace, ToolError, ToolErrorReason
-
 
 # Live BlobDepot (#54924): default 12 exhausted before finish on ~200-line pages
 # while DeepSeek kept returning tool_calls (HTTP 200). Raise the floor so a
@@ -188,6 +188,21 @@ def run_tool_critic_chunk(
         workspace = workspace_factory()
         loop = _ValidatingLoop(workspace, max_tool_turns=max_turns)
         messages: list[dict[str, object]] = list(initial)
+        if _attempt and last_detail == AttemptError.NON_FINAL.value:
+            messages.insert(
+                1,
+                {
+                    "role": "developer",
+                    "content": (
+                        "The previous session did not produce a complete tool response. "
+                        "The workspace has restarted from the original draft; previous "
+                        "session edits are not retained. Use smaller sequential apply_patch "
+                        "calls within the tool's changed-span limits and the per-turn output budget. "
+                        "Read touched lines after each patch. Finish only after the required "
+                        "article is complete; final validation still applies."
+                    ),
+                },
+            )
         try:
             while not loop.finished:
                 turn = complete(messages, CRITIC_TOOLS)

@@ -22,6 +22,14 @@ Rules:
 - After every successful apply_patch you MUST read the touched lines before
   any further mutate/grep/finish.
 - One apply_patch per assistant turn. finish must be alone in its turn.
+- Respect the changed-span limits in the apply_patch tool description,
+  including its relative limit as the file grows. Keep each tool response short;
+  the output budget is per turn, not for the whole article.
+- Recover a missing target with multiple small sequential patches, not one
+  whole-article insertion. Read the touched lines after each patch, then add the
+  next bounded piece. Preserve required code, anchors and assigned source-delta
+  scope. Do not finish with an incomplete article merely to fit a single response.
+  Only the completed file after finish can pass final validation and publication.
 - Preserve commands, options, identifiers, enums, placeholders, links,
   anchors, code spans, and fenced blocks. Prefer presentation-reference
   formatting for unchanged literals; otherwise normalize

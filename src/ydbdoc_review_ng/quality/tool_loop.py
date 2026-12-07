@@ -9,6 +9,9 @@ from enum import Enum
 from typing import Any
 
 from ydbdoc_review_ng.quality.workspace import (
+    PATCH_ABSOLUTE_BYTE_CAP,
+    PATCH_RELATIVE_RATIO,
+    SMALL_FILE_BYTE_THRESHOLD,
     CriticWorkspace,
     LineRange,
     ToolError,
@@ -93,7 +96,14 @@ CRITIC_TOOLS: list[dict[str, Any]] = [
             "name": "apply_patch",
             "description": (
                 "Apply a unified-diff hunk patch to the writable draft target. "
-                "One apply_patch per assistant turn; covering read required after."
+                "One apply_patch per assistant turn; covering read required after. "
+                f"Changed span must be at most {PATCH_ABSOLUTE_BYTE_CAP} characters "
+                "(sum of max(removed, added) characters per hunk, including diff line markers "
+                "and newlines). For a current file of at least "
+                f"{SMALL_FILE_BYTE_THRESHOLD} UTF-8 bytes, it must also be at most "
+                f"{PATCH_RELATIVE_RATIO:.0%} of that file size. "
+                "For missing targets, build content with small successive patches; "
+                "read touched lines after each, then finish only when complete."
             ),
             "parameters": {
                 "type": "object",
