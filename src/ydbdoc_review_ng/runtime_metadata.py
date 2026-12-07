@@ -29,7 +29,9 @@ _ROOT_TOC_NAMES = (
     "toc_x.yaml",
     "toc_changelog.yaml",
 )
-_MAX_LOCAL_TOC_FILES = 100
+# Bound include-graph I/O while covering the whole source navigation tree.
+# YDB PR 61166 at b42ff13c has 165 core TOCs; 100 rejected valid root traversal.
+_MAX_LOCAL_TOC_FILES = 256
 _ATX_H1 = re.compile(rb"(?m)^# [ \t]*(?P<title>[^\r\n]+?)[ \t]*(?:\r?$)")
 _CYRILLIC = re.compile(r"[А-Яа-яЁё]")
 

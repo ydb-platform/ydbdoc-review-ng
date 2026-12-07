@@ -508,12 +508,9 @@ def test_mixed_direction_model_is_also_after_source_toc_preflight():
 def test_root_toc_traverses_hyphenated_nested_include(toc_name: str) -> None:
     """PR 61166: root includes must accept real integrations/toc-*.yaml names."""
     files = {
-        (SOURCE, "ydb/docs/ru/core/toc.yaml"): (
-            b"items: [{include: integrations/toc_i.yaml}]\n"
-        ),
+        (SOURCE, "ydb/docs/ru/core/toc.yaml"): (b"items: [{include: integrations/toc_i.yaml}]\n"),
         (SOURCE, "ydb/docs/ru/core/integrations/toc_i.yaml"): (
-            "items:\n- name: Integrations\n  include:\n"
-            f"    mode: link\n    path: gui/{toc_name}\n"
+            f"items:\n- name: Integrations\n  include:\n    mode: link\n    path: gui/{toc_name}\n"
         ).encode(),
         (SOURCE, f"ydb/docs/ru/core/integrations/gui/{toc_name}"): (
             b"items:\n- name: New\n  href: new.md\n"
@@ -551,7 +548,7 @@ def test_hyphenated_toc_preserves_include_safety(include: str) -> None:
     path = RepoPath("ydb/docs/ru/core/integrations/gui/toc-ide.yaml")
     files = {
         (SOURCE, path.value): (
-            "items:\n- name: New\n  href: new.md\n" f"- include: {include}\n"
+            f"items:\n- name: New\n  href: new.md\n- include: {include}\n"
         ).encode(),
         (TARGET, "ydb/docs/en/core/integrations/gui/toc-ide.yaml"): b"items: []\n",
     }
@@ -566,3 +563,64 @@ def test_hyphenated_toc_preserves_include_safety(include: str) -> None:
             RepoPath("ydb/docs/en/core/integrations/gui/new.md"),
             new=True,
         )
+
+
+def test_large_root_toc_keeps_last_reachable_article() -> None:
+    """The PR 61166 source snapshot contains 165 TOCs, not fewer than 100."""
+    children = [f"section-{index}/toc-items.yaml" for index in range(164)]
+    root = "ydb/docs/ru/core/"
+    target_root = "ydb/docs/en/core/"
+    files = {
+        (SOURCE, root + "toc.yaml"): (
+            "items:\n" + "".join(f"- include: {child}\n" for child in children)
+        ).encode(),
+        (TARGET, target_root + children[-1]): b"items: []\n",
+    }
+    for child in children:
+        files[(SOURCE, root + child)] = b"items:\n- name: New\n  href: new.md\n"
+    visited = set()
+
+    class Reader:
+        def read_bytes(self, snapshot, path):
+            if snapshot == SOURCE:
+                visited.add(path.value)
+            return files.get((snapshot, path.value))
+
+    changes = MetadataProducer(Reader(), SOURCE, TARGET, ()).changes(
+        RepoPath(root + "section-163/new.md"),
+        RepoPath(target_root + "section-163/new.md"),
+        new=True,
+    )
+    assert len(changes) == 1
+    assert changes[0].path == RepoPath(target_root + "section-163/toc-items.yaml")
+    assert b"new.md" in changes[0].after
+    assert {root + child for child in children}.issubset(visited)
+
+
+@pytest.mark.parametrize("count", [256, 257])
+def test_toc_traversal_keeps_a_finite_read_budget(count: int) -> None:
+    root = "ydb/docs/ru/core/"
+    visited = []
+
+    class Reader:
+        def read_bytes(self, snapshot, path):
+            visited.append(path.value)
+            if path.value == root + "toc.yaml":
+                return (
+                    "items:\n"
+                    + "".join(
+                        f"- include: section-{index}/toc-items.yaml\n" for index in range(count - 1)
+                    )
+                ).encode()
+            return b"items: []\n"
+
+    metadata = MetadataProducer(Reader(), SOURCE, TARGET, ())
+    if count == 256:
+        paths = metadata._source_toc_paths(root.rstrip("/"), {root + "toc.yaml"})
+        assert len(paths) == 256
+        assert len(visited) == 256
+    else:
+        with pytest.raises(RuntimeBoundaryError, match="^unsupported_source_toc$"):
+            metadata._source_toc_paths(root.rstrip("/"), {root + "toc.yaml"})
+        # Reject the over-budget entry before performing its read.
+        assert len(visited) == 256
