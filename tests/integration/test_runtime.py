@@ -711,7 +711,8 @@ class ContentFilterServices(RuntimeServices):
         is_segment_translate = properties is not None and all(
             key.startswith("segment_") for key in properties
         )
-        if is_markdown_translate or is_segment_translate:
+        is_partial_translate = properties is not None and set(properties) == {"replacements"}
+        if is_markdown_translate or is_segment_translate or is_partial_translate:
             self.raw_request_bodies.append(request.body)
             response = super().model(request)
             if len(self.raw_request_bodies) <= self.filtered_responses:

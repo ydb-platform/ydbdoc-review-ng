@@ -139,7 +139,6 @@ from ydbdoc_review_ng.translation import (
     document_operator_guidance,
     parse_translation_response,
     prepare_document,
-    restore_document,
     validate_chunk_response,
     validate_translation_values,
 )
@@ -154,7 +153,6 @@ from ydbdoc_review_ng.translation.gates import check_publication_gates
 from ydbdoc_review_ng.translation.language import validate_translated_prose
 from ydbdoc_review_ng.translation.surgical import (
     SurgicalMode,
-    join_insert_hunk,
     plan_surgical_update,
 )
 from ydbdoc_review_ng.translation.thin import (
@@ -177,7 +175,6 @@ from ydbdoc_review_ng.translation_plan import (
     reconcile_fixed_outputs,
     translation_plan_sha256,
 )
-
 
 _YFM_MARKDOWN_INCLUDE = re.compile(
     rb" {0,3}\{%[ \t]+include[ \t]+"
@@ -2805,7 +2802,9 @@ class RuntimeContent:
                 payload = localize_markdown_link_destinations(payload, link_resolver)
             except ValueError:
                 raise InvalidTranslationResponse("translation_link_invalid") from None
-            source_text = payload.decode("utf-8")
+            from ydbdoc_review_ng.translation.protected_delta import ProtectedDelta
+            protected_payload = ProtectedDelta(payload, payload, payload)
+            source_text = protected_payload.masked_target.decode("utf-8")
             if existing_bytes is ...:
                 existing = (
                     None
@@ -2857,7 +2856,11 @@ class RuntimeContent:
                     previous = ""
                     continue
                 body = unwrap_thin_response(_normalize_provider_wrapping(result.text))
-                draft = body.encode("utf-8")
+                try:
+                    draft = protected_payload.restore(body.encode("utf-8"))
+                except ValueError as error:
+                    note, previous = str(error), body
+                    continue
                 failures = check_publication_gates(
                     draft,
                     source_locale=entry.pair.source_locale.value,
@@ -2893,17 +2896,22 @@ class RuntimeContent:
             _read_source_snapshot(self.source, "source_change_snapshot", entry.pair.source_path)
             or document.source
         )
-        changed_paths = (
-            {item.path for item in self.plans.preparation.inventory.files}
-            if self.plans is not None and self.plans.preparation.inventory.pair_decisions
-            else set()
-        )
-        partial_bilingual = (
-            entry.pair.source_path in changed_paths
-            and entry.pair.target_path in changed_paths
-            and target_reference_bytes is not None
-        )
-        if partial_bilingual:
+        if target_reference_bytes is not None and source_before is not None:
+            from ydbdoc_review_ng.translation.protected_delta import changed_code
+            # Retain proven deterministic URL/no-op edits. Never use the legacy
+            # whole-document fallback or let it bypass changed-code ownership.
+            changed_paths = ({item.path for item in self.plans.preparation.inventory.files}
+                             if self.plans is not None else set())
+            bilingual = (entry.pair.source_path in changed_paths
+                         and entry.pair.target_path in changed_paths)
+            if not bilingual and not changed_code(source_before, source_after):
+                surgical = plan_surgical_update(source_before, source_after, target_reference_bytes)
+                if surgical.mode in {SurgicalMode.UNIQUE_REPLACEMENTS, SurgicalMode.NOOP}:
+                    surgical_candidate = surgical.patched_target
+                    if surgical.mode is SurgicalMode.UNIQUE_REPLACEMENTS:
+                        self._unique_replacement_targets.add(entry.pair.target_path.value)
+        if (target_reference_bytes is not None and source_before is not None
+                and surgical_candidate is None):
             from ydbdoc_review_ng.translation.partial import PartialUpdateError, translate_partial
 
             assert target_reference_bytes is not None
@@ -2920,89 +2928,6 @@ class RuntimeContent:
             except PartialUpdateError:
                 # Do not fall back to append-only or unanchored-deletion heuristics.
                 raise InvalidTranslationResponse("partial_translation_patch_invalid") from None
-        elif target_reference_bytes is not None and source_before is not None:
-            surgical = plan_surgical_update(
-                source_before, source_after, target_reference_bytes
-            )
-            write_trace(
-                "translation",
-                "surgical",
-                "ok",
-                article=entry.pair.target_path.value,
-                code=surgical.mode.value,
-            )
-            if (
-                surgical.mode
-                in {SurgicalMode.UNIQUE_REPLACEMENTS, SurgicalMode.NOOP}
-                and surgical.patched_target is not None
-            ):
-                surgical_candidate = surgical.patched_target
-                if surgical.mode is SurgicalMode.UNIQUE_REPLACEMENTS:
-                    self._unique_replacement_targets.add(entry.pair.target_path.value)
-            elif surgical.mode is SurgicalMode.HUNKS:
-                patched = target_reference_bytes
-                translated_hunks: list[tuple[tuple[int, int], bytes]] = []
-                for hunk_index, hunk in enumerate(surgical.hunks, start=1):
-                    if hunk.target_span[0] == hunk.target_span[1] and not hunk.existing_target_fragment:
-                        try:
-                            restored = thin_translate_document(
-                                source_bytes=hunk.source_after,
-                                existing_bytes=b"",
-                            )
-                        except (InvalidTranslationResponse, RuntimeBoundaryError):
-                            translated_hunks = []
-                            break
-                        translated_hunks.append((hunk.target_span, restored))
-                        continue
-                    hunk_plan = build_markdown_plan(
-                        document.plan.source_snapshot,
-                        entry.pair.source_path,
-                        hunk.source_after,
-                    )
-                    hunk_prepared = prepare_document(
-                        hunk.source_after,
-                        hunk_plan,
-                        link_resolver=link_resolver,
-                    )
-                    with traced(
-                        "translation",
-                        "chunk",
-                        article=entry.pair.target_path.value,
-                        chunk_index=hunk_index,
-                        chunks_total=len(surgical.hunks),
-                    ):
-                        accepted_response, _failure, _invalid = invoke_chunk(
-                            hunk_prepared.chunks[0],
-                            hunk_index,
-                            prepared_doc=hunk_prepared,
-                            presentation_bytes=hunk.existing_target_fragment,
-                            chunks_total=len(surgical.hunks),
-                            semantic_baseline=True,
-                        )
-                    if accepted_response is None:
-                        translated_hunks = []
-                        break
-                    try:
-                        restored = restore_document(
-                            hunk.source_after,
-                            hunk_plan,
-                            hunk_prepared,
-                            (accepted_response,),
-                            allow_structure_diagnostics=True,
-                        )
-                    except (DocumentTranslationError, ValueError, TypeError, UnicodeError):
-                        translated_hunks = []
-                        break
-                    translated_hunks.append((hunk.target_span, restored))
-                if translated_hunks:
-                    for span, restored in sorted(
-                        translated_hunks, key=lambda item: item[0][0], reverse=True
-                    ):
-                        piece = restored
-                        if span[0] == span[1]:
-                            piece = join_insert_hunk(patched[: span[0]], piece)
-                        patched = patched[: span[0]] + piece + patched[span[1] :]
-                    surgical_candidate = patched
 
         def assembly_failure(stage: str, error: Exception) -> None:
             write_trace(

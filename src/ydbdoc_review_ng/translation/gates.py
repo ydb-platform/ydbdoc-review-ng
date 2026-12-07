@@ -157,6 +157,14 @@ def check_publication_gates(
         return (PublicationGateFailure("utf8_invalid", "target is not valid UTF-8"),)
 
     failures: list[PublicationGateFailure] = []
+    if previous_target is not None:
+        from ydbdoc_review_ng.anchors import markdown_explicit_anchors
+        html_id = re.compile(rb'<a\b[^>]*\b(?:id|name)\s*=\s*["\']([^"\']+)["\']', re.IGNORECASE)
+        old_ids = {x.decode("utf-8") for x in html_id.findall(previous_target)}
+        new_ids = {x.decode("utf-8") for x in html_id.findall(target)}
+        lost = (markdown_explicit_anchors(previous_target) | old_ids) - (markdown_explicit_anchors(target) | new_ids)
+        if lost:
+            failures.append(PublicationGateFailure("removed_target_anchor", ", ".join(sorted(lost))))
     if available_paths is not None:
         missing = missing_relative_includes(
             text,

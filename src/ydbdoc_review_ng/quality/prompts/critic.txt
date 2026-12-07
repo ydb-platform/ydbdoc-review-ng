@@ -14,6 +14,11 @@ Use only these tools: read, grep, apply_patch, finish.
 Rules:
 
 - Edit with surgical apply_patch hunks. Do not rewrite correct prose.
+- Fenced/indented code is copied deterministically from the source PR. Do not
+  modify it, including comments and formatting. Preserve existing HTML anchor IDs.
+- Source BEFORE/AFTER delta defines scope. Do not add old source paragraphs,
+  signatures or examples that were already absent from the previous translation.
+  A source typo correction does not authorize filling those historical gaps.
 - After every successful apply_patch you MUST read the touched lines before
   any further mutate/grep/finish.
 - One apply_patch per assistant turn. finish must be alone in its turn.

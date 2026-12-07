@@ -614,6 +614,24 @@ def classify_pairs(
                 and pair.ru.exists and any(locale == "ru" for locale, _ in units)):
             action = "ru_to_en"
             reason = "RU to EN fallback for uncertain direction. " + reason
+        # Code is synchronized by Python even when a model calls an output fix cosmetic.
+        if action == "no_translation":
+            from ydbdoc_review_ng.translation.protected_delta import synchronize_code
+            for locale, side, other in (("ru", pair.ru, pair.en), ("en", pair.en, pair.ru)):
+                item = next((f for f in files if side.path in
+                             (f.change.old_path, f.change.new_path)), None)
+                if item is None or item.before is None or item.after is None:
+                    continue
+                if other.content is None:
+                    continue
+                try:
+                    patched, missing = synchronize_code(item.before, item.after, other.content)
+                except ValueError:
+                    patched, missing = other.content, (b"ambiguous",)
+                if patched != other.content or missing:
+                    action = "ru_to_en" if locale == "ru" else "en_to_ru"
+                    reason = "Changed code must be synchronized from source. " + reason
+                    break
         decision = PairDecision(key, action, reason)
         write_trace(
             "direction",

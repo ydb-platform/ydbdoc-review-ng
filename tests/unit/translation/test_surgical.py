@@ -430,14 +430,14 @@ class _InsertOnlyModels:
 
     def invoke(self, request) -> ModelCallResult:
         self.prompts.append(request.prompt)
-        assert "KiKiMR" not in request.prompt
+        import json
         assert "tablet-recovery-mode" in request.prompt
-        return ModelCallResult(
-            "### Tablet Recovery Mode {#tablet-recovery-mode}\n\n"
-            "**Recovery mode** is the restore mode.\n",
-            None,
-            (),
-        )
+        evidence = json.loads(request.prompt.split("Evidence: ", 1)[1])
+        old = "**KiKiMR** is the old name.\n"
+        assert old in evidence["current_target"]
+        return ModelCallResult(json.dumps({"replacements": [{"old": old, "new": old +
+            "\n### Tablet Recovery Mode {#tablet-recovery-mode}\n\n"
+            "**Recovery mode** is the restore mode.\n"}]}), None, ())
 
 
 def test_runtime_translates_only_inserted_glossary_tail() -> None:

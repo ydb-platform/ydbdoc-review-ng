@@ -2150,14 +2150,12 @@ def test_correction_dialog_preserves_full_previous_response() -> None:
 def test_long_protected_fragment_does_not_inflate_model_prompt() -> None:
     source = b"```text\n" + b"x" * 5_000 + b"\n```\n\nVisible prose.\n"
     document = document_for(source, target=None)
-    prepared = prepare_document(document.source, document.plan)
-    models = ScriptedModels([prepared.chunks[0].text])
-
-    content_with(models).translate_document(
-        document
-    )
-
+    from ydbdoc_review_ng.translation.protected_delta import ProtectedDelta
+    protected = ProtectedDelta(source, source, source)
+    models = ScriptedModels([protected.masked_target.decode()])
+    content_with(models).translate_document(document)
     assert len(models.calls) == 1
+    assert "x" * 5000 not in models.calls[0].prompt
 
 
 def test_multiblock_unit_accepts_cosmetic_blank_line_change_without_retry() -> None:
@@ -2312,8 +2310,11 @@ def test_thin_translation_preserves_technical_examples_without_style_rewrites():
     body = ('---\ntitle: Example\ndescription: Keep separate\n---\n'
             '# sentence case\nBody with a hard break.  \nNext line.\n'
             '~~~text\nalpha\nbeta\nType `log`_`config` literally.\n~~~\n')
-    models = ScriptedModels([body, body])
-    _, result = content_with(models)._translate_document(document_for(body.encode(), target=None))
+    from ydbdoc_review_ng.translation.protected_delta import ProtectedDelta
+    source = body.encode()
+    protected = ProtectedDelta(source, source, source)
+    models = ScriptedModels([protected.masked_target.decode()])
+    _, result = content_with(models)._translate_document(document_for(source, target=None))
     assert result.translated_markdown == body.replace(
         "---\n# sentence case\n", "---\n\n# sentence case\n\n"
     )

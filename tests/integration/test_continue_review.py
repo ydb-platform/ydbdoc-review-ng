@@ -287,6 +287,7 @@ def metadata_review_services(toc_name="toc.yaml", href="a.md"):
         tree[RU + toc_name] = f"items:\n  - name: Source title\n    href: {href}\n".encode()
         tree[EN + toc_name] = b"items: []\n"
     services.changes[0]["status"] = "added"
+    services.snapshots[services.base].pop(RU + "a.md", None)
     services.snapshots[services.base][RU + toc_name] = b"items:\n"
     return services
 

@@ -252,10 +252,9 @@ class CaptureServices(RuntimeServices):
             role = "translate"
             self.translations += 1
             evidence = json.loads(prompt.split("\nEvidence: ", 1)[1])
-            # The source heading changed; an already translated target needs no edit.
-            assert "-# Previous source revision\n" in evidence["source_delta"]
-            assert evidence["source_current"].startswith("# Source ")
-            assert "+" + evidence["source_current"].strip() in evidence["source_delta"]
+            # Both unilateral and bilingual updates now use the same delta protocol.
+            assert evidence["source_delta"]
+            assert evidence["source_current"].startswith("# ")
             target = evidence["current_target"]
             assert target.startswith("# ")
             replacements = [] if target == "# Translated\n" else [

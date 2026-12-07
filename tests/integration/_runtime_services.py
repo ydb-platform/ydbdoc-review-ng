@@ -416,6 +416,11 @@ class RuntimeServices:
             prompt = request_prompt(body)
             if ("translation_required" in properties or "translation_action" in properties):
                 values = classification_response(prompt)
+            elif "replacements" in properties:
+                evidence = json.loads(prompt.split("Evidence: ", 1)[1])
+                target = evidence["current_target"]
+                translated = rewrite_markdown(evidence["source_current"], "Translated")
+                values = {"replacements": [{"old": target.rstrip("\n"), "new": translated.rstrip("\n")}]}
             elif "strings" in properties and type(properties["strings"]) is dict:
                 values = toc_string_translations(prompt, schema["schema"])
             elif properties and all(key.startswith("segment_") for key in properties):
@@ -528,8 +533,10 @@ class RuntimeServices:
         assert self.semantic_responses, "unexpected extra semantic model call"
         values = self.semantic_responses[0]
         if "verdict" in values:
-            # Critic tool loop should not see arbiter payloads.
-            raise AssertionError("critic tools requested but next semantic response is arbiter")
+            # No scripted correction: complete the mandatory critic pass, leaving
+            # the explicitly queued verdict for the independent arbiter.
+            self._tool_queue.extend([finish_only()])
+            return
         files = values.get("files")
         assert isinstance(files, dict), "critic semantic response must contain files"
         requested = set(drafts)

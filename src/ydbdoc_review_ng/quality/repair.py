@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections import Counter
 from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import Literal, Protocol
 
@@ -43,6 +44,8 @@ from ydbdoc_review_ng.translation import (
     verify_document_candidate,
 )
 from ydbdoc_review_ng.translation.contract import field_request_text
+from ydbdoc_review_ng.translation.gates import check_publication_gates
+from ydbdoc_review_ng.translation.protected_delta import fences
 
 _VERDICT_RANK = {Verdict.GREEN: 0, Verdict.YELLOW: 1, Verdict.RED: 2}
 _UnreviewedReason = Literal["context", "provider", "contract", "missing", "budget"]
@@ -364,6 +367,23 @@ def review_pr(
     delta_scopes: Mapping[str, PairDeltaScope] | None = None,
 ) -> tuple[dict[str, bytes], CriticResult]:
     """Correct/judge the PR in context-fitting whole source/target pair chunks."""
+    original_validate = validate_files
+
+    def validate_protected_files(files: Mapping[str, bytes]) -> None:
+        for path, candidate in files.items():
+            draft = translated_files.get(path)
+            if draft is None or not path.endswith(".md"):
+                continue
+            if Counter(f.data for f in fences(candidate)) != Counter(f.data for f in fences(draft)):
+                raise QualityInputError("critic_modified_protected_code")
+            failures = check_publication_gates(
+                candidate, source_locale="ru" if _glossary_locale(path) == "en" else "en",
+                target_path=path, previous_target=draft,
+            )
+            if failures:
+                raise QualityInputError(failures[0].code)
+        original_validate(files)
+
     inventory_pairs = _review_pairs(source_files, translated_files)
     exempt = frozenset({} if model_exempt_targets is None else model_exempt_targets)
     pairs = tuple(pair for pair in inventory_pairs if pair[1] not in exempt)
@@ -413,15 +433,16 @@ def review_pr(
     def fits(request: ModelRequest) -> bool:
         return _request_fits(executor, request, request_fits)
 
-    # Thin pipeline (§4.1 cutover): tool-using critic removed. Translate-time
-    # publication gates are the quality gate; successful draft bytes are reviewed.
-    # Missing required targets stay unreviewed RED. Arbiter still judges below.
     for _source, target in inventory_pairs:
         if translated_files.get(target) is None:
             mark_unreviewed((target,), "missing")
-    critic_chunks: tuple[tuple[tuple[str, str], ...], ...] = ()
-    _unused_tool_critic = (build_critic, on_successful_critic_chunk)
-    del _unused_tool_critic
+    critic_chunks = _pack_pair_chunks(pairs, build_request=build_critic, fits=fits)
+    packed_critic = {target for chunk in critic_chunks for _source, target in chunk}
+    for _source, target in pairs:
+        if target not in packed_critic:
+            mark_unreviewed((target,), "context")
+    if not inventory_pairs:
+        critic_chunks = ((),)
 
     for chunk_pairs in critic_chunks:
         target_paths = tuple(target for _source, target in chunk_pairs)
@@ -506,7 +527,7 @@ def review_pr(
             glossary_files=glossary,
             developer_prompt=initial.developer_prompt or "",
             user_prompt=initial.prompt,
-            validate_files=validate_files,
+            validate_files=validate_protected_files,
             presentation_reference=presentation,
             toc_snapshots=chunk_toc,
             after_patch=after_patch,

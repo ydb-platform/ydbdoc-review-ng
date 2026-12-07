@@ -13,6 +13,8 @@ no markdown fence wrapped around the entire file.
 Rules:
 - Preserve YFM/Diplodoc markup, {% include %}, {% note %}, anchors {#...},
   links, and templates like {{ ydb-short-name }} / {{ ydb-ui-name }}.
+- Preserve every [[YDBDOC_OPAQUE_...]] token exactly once, in the same position.
+  Python restores code and HTML from the source. Never expand or modify tokens.
 - Preserve code fences, shell commands, paths, identifiers, flags, and
   JSON/YAML keys exactly.
 - Translate prose to natural technical English (or Russian when the target
