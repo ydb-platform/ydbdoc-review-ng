@@ -82,10 +82,14 @@ def test_production_review_roles_cap_generation_under_reasoning_budget(builder) 
         assert "response_format" in payload
 
 
-def test_packing_budget_exposes_only_complete_wire_input_requirement() -> None:
+@pytest.mark.parametrize(
+    "model_name",
+    ["deepseek-v4-flash", "deepseek-v4.1-flash", "deepseek-v4.1-flash/latest"],
+)
+def test_packing_budget_exposes_only_complete_wire_input_requirement(model_name: str) -> None:
     transport = RecordingTransport()
     model = client(transport)
-    request = ModelRequest(ModelRole.CRITIC, "deepseek-v4-flash", "Review full files", None)
+    request = ModelRequest(ModelRole.CRITIC, model_name, "Review full files", None)
     budget = model.prepare_request(request)
     assert budget.input_tokens == len(budget.body)
     assert budget.max_tokens == min(262_144, 1_048_576 - budget.input_tokens)

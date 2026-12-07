@@ -379,7 +379,11 @@ def test_t017_f09_runtime_prices_ordinary_native_usage_without_synthetic_cost() 
     assert models.cost == Decimal("0.1440")
 
 
-def test_runtime_prices_deepseek_usage_including_cached_input() -> None:
+@pytest.mark.parametrize(
+    "model_name",
+    ["deepseek-v4-flash", "deepseek-v4.1-flash", "deepseek-v4.1-flash/latest"],
+)
+def test_runtime_prices_deepseek_usage_including_cached_input(model_name: str) -> None:
     class Persistence:
         def __init__(self) -> None:
             self.attempts = []
@@ -396,7 +400,7 @@ def test_runtime_prices_deepseek_usage_including_cached_input() -> None:
     )
     models.bind_job("current-job")
 
-    result = models.invoke(request("deepseek-v4-flash"))
+    result = models.invoke(request(model_name))
 
     assert result.success
     assert result.attempts[0].usage.cached_input_tokens == 20

@@ -327,8 +327,9 @@ def _provider_cost(document: Mapping[str, object] | None) -> Decimal | None:
     return cost if cost >= 0 else None
 
 
-# The serving API limits generation separately from the 1M-token context window.
-_DEEPSEEK_V4_FLASH_MAX_OUTPUT_TOKENS = 262_144
+# Keep the existing 256K output cap when moving to V4.1 Flash. Its larger
+# provider output allowance must not silently increase generation or budget.
+_DEEPSEEK_FLASH_MAX_OUTPUT_TOKENS = 262_144
 
 
 def _context_retry_body(document: Mapping[str, object] | None, body: bytes) -> bytes | None:
@@ -395,10 +396,10 @@ class _BaseYandexClient:
     def prepare_request(self, request: ModelRequest, /) -> ContextBudget:
         model_uri = normalize_model_uri(request.model, self.credentials.folder_id)
         max_tokens_cap = request.max_output_tokens
-        if "deepseek-v4-flash" in model_uri.split("/"):
+        if {"deepseek-v4-flash", "deepseek-v4.1-flash"}.intersection(model_uri.split("/")):
             max_tokens_cap = min(
-                max_tokens_cap if max_tokens_cap is not None else _DEEPSEEK_V4_FLASH_MAX_OUTPUT_TOKENS,
-                _DEEPSEEK_V4_FLASH_MAX_OUTPUT_TOKENS,
+                max_tokens_cap if max_tokens_cap is not None else _DEEPSEEK_FLASH_MAX_OUTPUT_TOKENS,
+                _DEEPSEEK_FLASH_MAX_OUTPUT_TOKENS,
             )
         return calculate_context_budget(
             lambda max_tokens: serialize_json(self._payload(request, model_uri, max_tokens)),

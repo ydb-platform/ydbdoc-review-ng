@@ -297,7 +297,7 @@ def test_translation_failure_cannot_invoke_yandex_fallback() -> None:
     with pytest.raises(RuntimeBoundaryError, match="translation_model_failed"):
         content_with(models).translate_document(document)
 
-    assert [call.model for call in models.calls] == ["deepseek-v4-flash"]
+    assert [call.model for call in models.calls] == ["deepseek-v4.1-flash"]
 
 
 @pytest.mark.parametrize("role", ["translator", "classifier", "critic", "arbiter"])
@@ -362,7 +362,7 @@ def test_production_models_ignore_legacy_model_overrides(role) -> None:
         )
         calls = [call for call in review_models.calls if call.role.value == role]
     assert calls
-    assert {call.model for call in calls} == {"deepseek-v4-flash"}
+    assert {call.model for call in calls} == {"deepseek-v4.1-flash"}
     provider = YandexOpenAIClient(
         YandexCredentials("secret", "folder"), lambda wire: None, lambda attempt: None
     )
