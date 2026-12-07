@@ -3486,7 +3486,13 @@ class RuntimeContent:
             if head not in allowed:
                 raise RuntimeBoundaryError("continue_translation_head_mismatch")
 
+        published_corrections: dict[str, bytes] = {}
+
         def validate_files(corrected: Mapping[str, bytes]) -> None:
+            # Reject a chunk whose in-flight dependency is still missing before
+            # publication: the critic can return RED and retain pending paths.
+            # Include prior chunks so repaired dependencies are not read as null.
+            self._require_in_flight_target_anchors({**files, **published_corrections, **corrected})
             for name, target in corrected.items():
                 path = RepoPath(name)
                 kind = classify_path(self.roots, path).kind
@@ -3574,8 +3580,6 @@ class RuntimeContent:
                 tuple(sorted({**files, **corrected}.items())),
                 toc_postconditions=toc_postconditions,
             )
-
-        published_corrections: dict[str, bytes] = {}
 
         def publish_critic_chunk(corrected_files: Mapping[str, bytes]) -> None:
             # REQUIREMENTS §4.1: successful critic chunk commits/pushes immediately.
