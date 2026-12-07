@@ -502,3 +502,67 @@ def test_mixed_direction_model_is_also_after_source_toc_preflight():
         runtime.doc_translate(TranslateWorkflowInput(42, GitSha(services.source), Decimal(10)))
     assert not any(method in {"MODEL", "POST", "PATCH"} for method, _ in services.events)
     assert services.audit[-1]["status"] == "failed"
+
+
+@pytest.mark.parametrize("toc_name", ["toc-ide.yaml", "toc-sql-translation.yml"])
+def test_root_toc_traverses_hyphenated_nested_include(toc_name: str) -> None:
+    """PR 61166: root includes must accept real integrations/toc-*.yaml names."""
+    files = {
+        (SOURCE, "ydb/docs/ru/core/toc.yaml"): (
+            b"items: [{include: integrations/toc_i.yaml}]\n"
+        ),
+        (SOURCE, "ydb/docs/ru/core/integrations/toc_i.yaml"): (
+            "items:\n- name: Integrations\n  include:\n"
+            f"    mode: link\n    path: gui/{toc_name}\n"
+        ).encode(),
+        (SOURCE, f"ydb/docs/ru/core/integrations/gui/{toc_name}"): (
+            b"items:\n- name: New\n  href: new.md\n"
+        ),
+        (TARGET, f"ydb/docs/en/core/integrations/gui/{toc_name}"): b"items: []\n",
+    }
+
+    class Reader:
+        def read_bytes(self, snapshot, path):
+            return files.get((snapshot, path.value))
+
+    changes = MetadataProducer(Reader(), SOURCE, TARGET, ()).changes(
+        RepoPath("ydb/docs/ru/core/integrations/gui/new.md"),
+        RepoPath("ydb/docs/en/core/integrations/gui/new.md"),
+        new=True,
+    )
+    assert len(changes) == 1
+    assert changes[0].path == RepoPath(f"ydb/docs/en/core/integrations/gui/{toc_name}")
+    assert changes[0].before == b"items: []\n"
+    assert b"new.md" in changes[0].after
+
+
+@pytest.mark.parametrize(
+    "include",
+    [
+        "../../../outside/toc-ide.yaml",
+        "/toc-ide.yaml",
+        "https://example.com/toc-ide.yaml",
+        "missing/toc-ide.yaml",
+        "toc-ide.yaml",
+        "page.yaml",
+    ],
+)
+def test_hyphenated_toc_preserves_include_safety(include: str) -> None:
+    path = RepoPath("ydb/docs/ru/core/integrations/gui/toc-ide.yaml")
+    files = {
+        (SOURCE, path.value): (
+            "items:\n- name: New\n  href: new.md\n" f"- include: {include}\n"
+        ).encode(),
+        (TARGET, "ydb/docs/en/core/integrations/gui/toc-ide.yaml"): b"items: []\n",
+    }
+
+    class Reader:
+        def read_bytes(self, snapshot, path):
+            return files.get((snapshot, path.value))
+
+    with pytest.raises(RuntimeBoundaryError, match="^unsupported_source_toc$"):
+        MetadataProducer(Reader(), SOURCE, TARGET, (path,)).changes(
+            RepoPath("ydb/docs/ru/core/integrations/gui/new.md"),
+            RepoPath("ydb/docs/en/core/integrations/gui/new.md"),
+            new=True,
+        )

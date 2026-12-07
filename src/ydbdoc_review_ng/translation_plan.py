@@ -32,7 +32,7 @@ from ydbdoc_review_ng.scope import (
 )
 from ydbdoc_review_ng.toc_delta import TocDeltaError, planned_toc_markdown_additions
 
-_TOC_NAME = re.compile(r"^toc(?:_[A-Za-z0-9-]+)?\.ya?ml$")
+_TOC_NAME = re.compile(r"^toc(?:[-_][A-Za-z0-9-]+)?\.ya?ml$")
 _ASSET_EXTENSIONS = frozenset(
     {".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".ico", ".pdf"}
 )

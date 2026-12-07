@@ -292,7 +292,10 @@ def metadata_review_services(toc_name="toc.yaml", href="a.md"):
     return services
 
 
-@pytest.mark.parametrize("toc_name,href", [("toc.yaml", "a.md"), ("nav/toc.yaml", "../a.md")])
+@pytest.mark.parametrize(
+    "toc_name,href",
+    [("toc.yaml", "a.md"), ("nav/toc.yaml", "../a.md"), ("nav/toc-ide.yaml", "../a.md")],
+)
 def test_continue_preserves_complete_corrected_toc_with_residual_finding(toc_name, href):
     services = metadata_review_services(toc_name, href)
     saved = services.start_review()

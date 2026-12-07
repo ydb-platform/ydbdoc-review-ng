@@ -19,7 +19,7 @@ from ydbdoc_review_ng.runtime_github import RuntimeBoundaryError
 from ydbdoc_review_ng.toc_delta import TocDeltaError, apply_toc_delta, remove_toc_hrefs
 
 _REDIRECT = re.compile(rb"(?m)^ *- from: *([^\r\n]+)\r?\n *to: *([^\r\n]+)\r?$")
-_TOC_NAME = re.compile(r"^toc(?:_[A-Za-z0-9-]+)?\.ya?ml$")
+_TOC_NAME = re.compile(r"^toc(?:[-_][A-Za-z0-9-]+)?\.ya?ml$")
 _ROOT_TOC_NAMES = (
     "toc.yaml",
     "toc.yml",

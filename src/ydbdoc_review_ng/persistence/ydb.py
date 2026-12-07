@@ -165,7 +165,7 @@ class ContinuationCheckpoint:
             and bool(self.state.review_paths)
             and all(
                 re.fullmatch(
-                    r"toc(?:_[A-Za-z0-9-]+)?\.ya?ml", posixpath.basename(path.value)
+                    r"toc(?:[-_][A-Za-z0-9-]+)?\.ya?ml", posixpath.basename(path.value)
                 )
                 for path in self.state.review_paths
             )
@@ -192,7 +192,7 @@ class ContinuationCheckpoint:
             for path in referenced
             if path.value == "resource-review"
             or re.fullmatch(
-                r"toc(?:_[A-Za-z0-9-]+)?\.ya?ml", posixpath.basename(path.value)
+                r"toc(?:[-_][A-Za-z0-9-]+)?\.ya?ml", posixpath.basename(path.value)
             )
         }
         if not referenced.issubset(set(self.scope_target_paths) | metadata):

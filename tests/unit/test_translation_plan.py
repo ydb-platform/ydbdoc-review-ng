@@ -320,6 +320,8 @@ def test_complete_pair_target_change_and_outside_file_are_explicit() -> None:
         "toc_x.yaml",
         "toc_changelog.yaml",
         "toc_custom-2.yml",
+        "toc-ide.yaml",
+        "toc-sql-translation.yml",
     ],
 )
 @pytest.mark.parametrize("status", ["added", "modified"])
