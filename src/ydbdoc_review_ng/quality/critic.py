@@ -266,7 +266,10 @@ def parse_pr_arbiter_response(
     if type(raw_verdict) is not str or raw_verdict not in {"GREEN", "YELLOW", "RED"}:
         raise CriticResponseError(CriticResponseErrorReason.INVALID_VERDICT)
     raw_findings = document["findings"]
-    findings, _dropped_bad_locations = _parse_findings(raw_findings, target_texts)
+    findings, dropped_bad_locations = _parse_findings(raw_findings, target_texts)
+    if dropped_bad_locations:
+        # An ungrounded warning is an incomplete review, not proof of correctness.
+        raise CriticResponseError(CriticResponseErrorReason.INVALID_FINDING)
     if (raw_verdict == "GREEN") != (type(raw_findings) is list and not raw_findings):
         raise CriticResponseError(CriticResponseErrorReason.INCONSISTENT_RESULT)
     findings = _drop_noop_arbiter_findings(findings)

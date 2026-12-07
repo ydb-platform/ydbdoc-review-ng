@@ -81,8 +81,7 @@ def test_arbiter_receives_complete_final_pr_and_glossary() -> None:
     assert built.model == "independent-arbiter"
     assert built.max_output_tokens == 12_288
     assert (
-        "<operator-context>\nПроверьте согласованность названия.</operator-context>"
-        in built.prompt
+        "<operator-context>\nПроверьте согласованность названия.</operator-context>" in built.prompt
     )
 
 
@@ -225,29 +224,22 @@ def test_arbiter_rejects_nonnull_snippet_for_missing_target() -> None:
 
 
 @pytest.mark.parametrize("content", [b"", b"items:\n  - name: Corrected\n"])
-def test_arbiter_drops_uncitable_findings_instead_of_forcing_red(
-    content: bytes,
-) -> None:
-    result = quality.parse_pr_arbiter_response(
-        json.dumps({"verdict": "RED", "findings": [FINDING]}),
-        target_files={"docs/en/toc.yaml": content},
-    )
-    assert result.verdict is quality.Verdict.GREEN
-    assert result.findings == ()
+def test_arbiter_rejects_uncitable_findings_instead_of_inventing_green(content: bytes) -> None:
+    with pytest.raises(quality.CriticResponseError):
+        quality.parse_pr_arbiter_response(
+            json.dumps({"verdict": "RED", "findings": [FINDING]}),
+            target_files={"docs/en/toc.yaml": content},
+        )
 
 
 @pytest.mark.parametrize("snippet", ["", None])
-def test_arbiter_drops_missing_existing_target_snippet_to_green(
-    snippet: str | None,
-) -> None:
+def test_arbiter_rejects_missing_existing_target_snippet(snippet: str | None) -> None:
     finding = {**FINDING, "searchable_snippet": snippet}
-    result = quality.parse_pr_arbiter_response(
-        json.dumps({"verdict": "YELLOW", "findings": [finding]}),
-        target_files=FINAL_FILES,
-    )
-
-    assert result.verdict is quality.Verdict.GREEN
-    assert result.findings == ()
+    with pytest.raises(quality.CriticResponseError):
+        quality.parse_pr_arbiter_response(
+            json.dumps({"verdict": "YELLOW", "findings": [finding]}),
+            target_files=FINAL_FILES,
+        )
 
 
 def test_arbiter_checks_unicode_snippet_on_crlf_line_without_normalization() -> None:
@@ -260,26 +252,21 @@ def test_arbiter_checks_unicode_snippet_on_crlf_line_without_normalization() -> 
     assert result.findings[0].target_line == 2
 
 
-def test_arbiter_keeps_valid_sibling_and_drops_ambiguous_snippet() -> None:
+def test_arbiter_rejects_incomplete_review_even_with_valid_sibling() -> None:
     valid = {
         **FINDING,
         "target_path": "docs/en/article.md",
         "searchable_snippet": "complete corrected text",
     }
     ambiguous = {**FINDING, "searchable_snippet": "Article"}
-    result = quality.parse_pr_arbiter_response(
-        json.dumps({"verdict": "YELLOW", "findings": [valid, ambiguous]}),
-        target_files={
-            "docs/en/article.md": FINAL_FILES["docs/en/article.md"],
-            "docs/en/toc.yaml": b"Article and Article\n",
-        },
-    )
-
-    assert result.verdict is quality.Verdict.YELLOW
-    assert len(result.findings) == 1
-    assert result.findings[0].target_path == "docs/en/article.md"
-    assert result.findings[0].target_line == 3
-    assert result.findings[0].searchable_snippet == "complete corrected text"
+    with pytest.raises(quality.CriticResponseError):
+        quality.parse_pr_arbiter_response(
+            json.dumps({"verdict": "YELLOW", "findings": [valid, ambiguous]}),
+            target_files={
+                "docs/en/article.md": FINAL_FILES["docs/en/article.md"],
+                "docs/en/toc.yaml": b"Article and Article\n",
+            },
+        )
 
 
 def test_arbiter_drops_ne_trebuetsya_noise_to_green() -> None:

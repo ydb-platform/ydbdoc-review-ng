@@ -3619,6 +3619,7 @@ class RuntimeContent:
             binary_manifest=binary_manifest,
             presentation_reference_files=presentation_reference_files,
             delta_scopes=self._markdown_delta_scopes(source_files, translated_files),
+            protect_translation_delta=snapshot.mode is Mode.DOC_TRANSLATE,
         )
         repaired = corrected != translated_files
         files.update(corrected)

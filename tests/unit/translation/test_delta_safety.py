@@ -163,6 +163,7 @@ def test_changed_absent_historical_signature_need_not_be_added():
 def test_critic_cannot_publish_corrupted_source_code_or_existing_anchor(corruption):
     from tests.support.scripted_models import ScriptedModels
     from ydbdoc_review_ng.quality.repair import review_pr
+
     draft = b'# H\n<a id="stable"></a>\n```sql\nSELECT 2;\n```\n'
     broken = draft
     if corruption == "code":
@@ -170,13 +171,20 @@ def test_critic_cannot_publish_corrupted_source_code_or_existing_anchor(corrupti
     elif corruption == "anchor":
         broken = draft.replace(b'<a id="stable"></a>', b"")
     payload = json.dumps({"files": {"en/a.md": broken.decode()}})
-    models = ScriptedModels([payload, payload, '{"verdict":"GREEN","findings":[]}']
-                            if corruption != "none" else [payload, '{"verdict":"GREEN","findings":[]}'])
+    models = ScriptedModels(
+        [payload, payload, '{"verdict":"GREEN","findings":[]}']
+        if corruption != "none"
+        else [payload, '{"verdict":"GREEN","findings":[]}']
+    )
     published = []
     corrected, result = review_pr(
-        models, critic_model="m", arbiter_model="m",
-        source_files={"ru/a.md": draft}, translated_files={"en/a.md": draft},
-        glossary_files={}, validate_files=lambda files: None,
+        models,
+        critic_model="m",
+        arbiter_model="m",
+        source_files={"ru/a.md": draft},
+        translated_files={"en/a.md": draft},
+        glossary_files={},
+        validate_files=lambda files: None,
         on_successful_critic_chunk=published.append,
     )
     assert result.verdict.value == ("GREEN" if corruption == "none" else "RED")
@@ -186,19 +194,26 @@ def test_critic_cannot_publish_corrupted_source_code_or_existing_anchor(corrupti
 
 def test_unequal_code_replacement_is_not_mistaken_for_new_examples():
     from ydbdoc_review_ng.translation.protected_delta import ProtectedDelta
-    old = b'```sql\nSELECT 1;\n```\n'
-    new = b'```sql\nSELECT 2;\n```\n\n```sql\nSELECT 3;\n```\n'
+
+    old = b"```sql\nSELECT 1;\n```\n"
+    new = b"```sql\nSELECT 2;\n```\n\n```sql\nSELECT 3;\n```\n"
     with pytest.raises(ValueError, match="ambiguous_code_block_replacement"):
-        ProtectedDelta(old, new, b'# Existing English\n')
+        ProtectedDelta(old, new, b"# Existing English\n")
 
 
 def test_source_typo_does_not_authorize_adding_historical_prose():
-    old = b'# H\n\nA typo here.\n'
-    new = old.replace(b'typo', b'correction')
+    old = b"# H\n\nA typo here.\n"
+    new = old.replace(b"typo", b"correction")
+
     def add_old_prose(req):
-        return ModelCallResult(json.dumps({"replacements": [{"old": "# H", "new": "# H\n\nA correction here."}]}), None, ())
+        return ModelCallResult(
+            json.dumps({"replacements": [{"old": "# H", "new": "# H\n\nA correction here."}]}),
+            None,
+            (),
+        )
+
     with pytest.raises(PartialUpdateError, match="unrelated_prose_insertion"):
-        translate(old, new, b'# H\n', add_old_prose)
+        translate(old, new, b"# H\n", add_old_prose)
 
 
 def test_adding_repeated_code_fails_closed_when_placement_is_ambiguous():
@@ -208,3 +223,54 @@ def test_adding_repeated_code_fails_closed_when_placement_is_ambiguous():
     after = before + b"```sql\nSELECT 1;\n```\n"
     with pytest.raises(ValueError, match="ambiguous"):
         synchronize_code(before, after, before)
+
+
+def test_source_delta_keeps_late_changes_after_insertions():
+    from ydbdoc_review_ng.quality.delta_scope import build_pair_delta_scope
+
+    before = b"Introduction.\n" + b"Unchanged.\n" * 40 + b"Late old value.\n"
+    after = before.replace(b"Introduction.\n", b"Introduction.\nNew paragraph.\n").replace(
+        b"Late old value.", b"Late new value."
+    )
+    scope = build_pair_delta_scope(
+        before, after, after, source_path="ru/a.md", target_path="en/a.md"
+    )
+    assert any("Late old value." in old and "Late new value." in new for old, new in scope.items)
+
+
+def test_critic_patch_cannot_smuggle_unrelated_edits_in_a_touched_range():
+    from ydbdoc_review_ng.quality.delta_scope import delta_touched_guard
+    from ydbdoc_review_ng.quality.workspace import ToolError
+
+    original = b"Changed line.\nUnrelated line.\n"
+    with pytest.raises(ToolError):
+        delta_touched_guard(original, (1,))(b"Fixed changed line.\nRewritten unrelated line.\n")
+
+
+@pytest.mark.parametrize("candidate", [b"First.\nSecond.\n", b"First.\r\nSecond."])
+def test_critic_cannot_rewrite_line_endings_outside_delta(candidate):
+    from ydbdoc_review_ng.quality.delta_scope import delta_touched_guard
+    from ydbdoc_review_ng.quality.workspace import ToolError
+
+    with pytest.raises(ToolError):
+        delta_touched_guard(b"First.\r\nSecond.\r\n", ())(candidate)
+
+
+def test_arbiter_warning_with_bad_location_cannot_become_green():
+    from ydbdoc_review_ng.quality.critic import CriticResponseError, parse_pr_arbiter_response
+
+    raw = json.dumps(
+        {
+            "verdict": "RED",
+            "findings": [
+                {
+                    "target_path": "en/a.md",
+                    "searchable_snippet": "Missing text",
+                    "reason": "Meaning is wrong.",
+                    "expected_correction": "Restore the source meaning.",
+                }
+            ],
+        }
+    )
+    with pytest.raises(CriticResponseError):
+        parse_pr_arbiter_response(raw, target_files={"en/a.md": b"Actual text.\n"})

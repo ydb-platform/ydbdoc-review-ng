@@ -11,7 +11,6 @@ from ydbdoc_review_ng.quality.workspace import ToolError, ToolErrorReason
 from ydbdoc_review_ng.translation.surgical import SurgicalMode, plan_surgical_update
 
 _TOUCH_PAD = 1
-_MAX_DELTA_ITEMS = 16
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,23 +25,26 @@ class PairDeltaScope:
 
 
 def _changed_source_items(before: bytes, after: bytes) -> tuple[tuple[str, str], ...]:
-    before_lines = before.splitlines()
-    after_lines = after.splitlines()
-    if len(before_lines) != len(after_lines):
-        items: list[tuple[str, str]] = []
-        limit = min(len(before_lines), len(after_lines), _MAX_DELTA_ITEMS)
-        for left, right in zip(before_lines[:limit], after_lines[:limit], strict=True):
-            if left != right:
-                items.append((left.decode("utf-8", "replace"), right.decode("utf-8", "replace")))
-        return tuple(items)
-    items = []
-    for left, right in zip(before_lines, after_lines, strict=True):
-        if left == right:
-            continue
-        items.append((left.decode("utf-8", "replace"), right.decode("utf-8", "replace")))
-        if len(items) >= _MAX_DELTA_ITEMS:
-            break
-    return tuple(items)
+    before_lines = before.decode("utf-8").splitlines()
+    after_lines = after.decode("utf-8").splitlines()
+    # Compare complete hunks. Zipping shifted lines loses every later change.
+    return tuple(
+        ("\n".join(before_lines[i:j]), "\n".join(after_lines[a:b]))
+        for tag, i, j, a, b in difflib.SequenceMatcher(
+            a=before_lines, b=after_lines, autojunk=False
+        ).get_opcodes()
+        if tag != "equal"
+    )
+
+
+def target_delta_lines(before: bytes, after: bytes) -> tuple[int, ...]:
+    touched: set[int] = set()
+    for tag, _i, _j, a, b in difflib.SequenceMatcher(
+        a=before.splitlines(), b=after.splitlines(), autojunk=False
+    ).get_opcodes():
+        if tag != "equal":
+            touched.update(range(a + 1, b + 1) if b > a else (max(1, a),))
+    return tuple(sorted(touched))
 
 
 def _lines_containing(text: bytes, needles: tuple[bytes, ...]) -> tuple[int, ...]:
@@ -165,8 +167,8 @@ def format_delta_brief(scopes: Sequence[PairDeltaScope]) -> str:
         ),
         "Critic: if the delta is already in the draft, finish without patches.",
         (
-            "Arbiter: default GREEN. Finding only if the delta is missing/wrong or "
-            "previous EN outside the delta was damaged."
+            "Arbiter: verify every source delta. Report missing/wrong translations "
+            "and damage to previous EN. Do not assume GREEN before checking."
         ),
     ]
     for scope in scopes:
@@ -233,14 +235,15 @@ def delta_touched_guard(original: bytes, touched: Sequence[int], *, pad: int = 0
     def after_patch(candidate: bytes) -> None:
         if candidate == original:
             return
-        old_lines = original.splitlines()
-        new_lines = candidate.splitlines()
+        old_lines = original.splitlines(keepends=True)
+        new_lines = candidate.splitlines(keepends=True)
         matcher = difflib.SequenceMatcher(a=old_lines, b=new_lines, autojunk=False)
         for tag, i1, i2, _j1, _j2 in matcher.get_opcodes():
             if tag == "equal":
                 continue
             nearby = {i1, i1 + 1} if tag == "insert" else set(range(i1 + 1, i2 + 1))
-            if not nearby.intersection(allowed):
+            permitted = bool(nearby.intersection(allowed)) if tag == "insert" else nearby <= allowed
+            if not permitted:
                 raise ToolError(
                     ToolErrorReason.INVALID_PATCH,
                     f"patch outside PR delta (source lines {i1 + 1}-{i2})",

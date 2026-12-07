@@ -6,6 +6,7 @@ import json
 import os
 from collections import Counter
 from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import replace
 from typing import Literal, Protocol
 
 import yaml
@@ -24,6 +25,7 @@ from ydbdoc_review_ng.quality.delta_scope import (
     apply_delta_finding_filter,
     delta_touched_guard,
     format_delta_brief,
+    target_delta_lines,
 )
 from ydbdoc_review_ng.quality.tool_critic import (
     run_tool_critic_chunk,
@@ -365,6 +367,7 @@ def review_pr(
     presentation_reference_files: Mapping[str, bytes] | None = None,
     model_exempt_targets: Collection[str] | None = None,
     delta_scopes: Mapping[str, PairDeltaScope] | None = None,
+    protect_translation_delta: bool = False,
 ) -> tuple[dict[str, bytes], CriticResult]:
     """Correct/judge the PR in context-fitting whole source/target pair chunks."""
     original_validate = validate_files
@@ -388,6 +391,18 @@ def review_pr(
     exempt = frozenset({} if model_exempt_targets is None else model_exempt_targets)
     pairs = tuple(pair for pair in inventory_pairs if pair[1] not in exempt)
     scopes = {} if delta_scopes is None else dict(delta_scopes)
+    presentation_refs = ({} if presentation_reference_files is None else dict(presentation_reference_files))
+    bounded_targets: set[str] = set()
+    for target, scope in tuple(scopes.items()):
+        previous, draft = presentation_refs.get(target), translated_files.get(target)
+        if protect_translation_delta and previous is not None and draft is not None and scope.items:
+            # Critic can repair the translated delta, but cannot resynchronize
+            # untouched historical content. Findings remain unrestricted so a
+            # genuinely missing change cannot be filtered into a false GREEN.
+            scopes[target] = replace(scope, change_class="source_delta",
+                                     touched_lines=target_delta_lines(previous, draft),
+                                     restrict_findings=False, pad=0)
+            bounded_targets.add(target)
     brief = format_delta_brief(tuple(scopes[target] for _source, target in pairs if target in scopes))
     if brief:
         operator_context = brief if not operator_context else f"{brief}\n\n{operator_context}"
@@ -397,9 +412,6 @@ def review_pr(
     unreviewed: dict[str, _UnreviewedReason] = {}
     # §4: empty Markdown inventory still reviews resources; NON_FINAL cannot invent GREEN.
     resource_review_reason: _UnreviewedReason | None = None
-    presentation_refs = (
-        {} if presentation_reference_files is None else dict(presentation_reference_files)
-    )
 
     def mark_unreviewed(paths: Sequence[str], reason: _UnreviewedReason) -> None:
         for path in paths:
@@ -508,8 +520,7 @@ def review_pr(
         scope = scopes.get(target_path)
         if (
             scope is not None
-            and scope.restrict_findings
-            and scope.touched_lines
+            and (target_path in bounded_targets or (scope.restrict_findings and scope.touched_lines))
             and draft is not None
         ):
             after_patch = _compose_after_patch(
