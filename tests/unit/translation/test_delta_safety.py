@@ -10,6 +10,12 @@ from ydbdoc_review_ng.translation.gates import check_publication_gates
 from ydbdoc_review_ng.translation.partial import PartialUpdateError, translate_partial
 
 
+def block_edit(request, containing, transform):
+    evidence = json.loads(request.prompt.split("Evidence: ", 1)[1])
+    block = next(block for block in evidence["target_blocks"] if containing in block["text"])
+    return {"block_id": block["block_id"], "new": transform(block["text"])}
+
+
 def translate(before, after, target, invoke):
     return translate_partial(
         before,
@@ -46,7 +52,15 @@ def test_model_cannot_rewrite_code_when_translating_prose():
 
     def corrupt(req):
         return ModelCallResult(
-            json.dumps({"replacements": [{"old": "SELECT 1;", "new": "SELECT 999;"}]}), None, ()
+            json.dumps(
+                {
+                    "replacements": [
+                        block_edit(req, "YDBDOC_OPAQUE_", lambda old: "```yql\nSELECT 999;\n```\n")
+                    ]
+                }
+            ),
+            None,
+            (),
         )
 
     with pytest.raises(PartialUpdateError):
@@ -73,7 +87,11 @@ def test_prose_delta_keeps_existing_code_and_html_bytes():
         assert "SELECT 1;" not in evidence["current_target"]
         assert "<a id=" not in evidence["current_target"]
         return ModelCallResult(
-            json.dumps({"replacements": [{"old": "Old.", "new": "New."}]}), None, ()
+            json.dumps(
+                {"replacements": [block_edit(req, "Old.", lambda old: old.replace("Old.", "New."))]}
+            ),
+            None,
+            (),
         )
 
     assert translate(old, new, target, update) == target.replace(b"Old.", b"New.")
@@ -207,13 +225,19 @@ def test_source_typo_does_not_authorize_adding_historical_prose():
 
     def add_old_prose(req):
         return ModelCallResult(
-            json.dumps({"replacements": [{"old": "# H", "new": "# H\n\nA correction here."}]}),
+            json.dumps(
+                {
+                    "replacements": [
+                        block_edit(req, "# H", lambda old: old + "A correction here.\n\n")
+                    ]
+                }
+            ),
             None,
             (),
         )
 
     with pytest.raises(PartialUpdateError, match="unrelated_prose_insertion"):
-        translate(old, new, b"# H\n", add_old_prose)
+        translate(old, new, b"# H\n\nExisting unrelated prose.\n", add_old_prose)
 
 
 def test_adding_repeated_code_fails_closed_when_placement_is_ambiguous():
@@ -290,13 +314,31 @@ def test_model_gets_masked_before_after_and_actionable_scope_retry():
         calls.append(request)
         if len(calls) == 1:
             return ModelCallResult(
-                json.dumps({"replacements": [{"old": "Old.", "new": "New.\n\nHistorical prose."}]}),
+                json.dumps(
+                    {
+                        "replacements": [
+                            block_edit(
+                                request,
+                                "Old.",
+                                lambda old: old.replace("Old.", "New.\n\nHistorical prose."),
+                            )
+                        ]
+                    }
+                ),
                 None,
                 (),
             )
         assert "added unrelated paragraphs" in request.prompt
         return ModelCallResult(
-            json.dumps({"replacements": [{"old": "Old.", "new": "New."}]}), None, ()
+            json.dumps(
+                {
+                    "replacements": [
+                        block_edit(request, "Old.", lambda old: old.replace("Old.", "New."))
+                    ]
+                }
+            ),
+            None,
+            (),
         )
 
     assert translate(old, new, old, invoke) == new

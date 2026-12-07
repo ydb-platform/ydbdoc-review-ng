@@ -22,15 +22,15 @@ def response(edits):
             "Base.\n",
             "Base.\n\nA.\n\nB.\n",
             b"Base EN.\r\n\r\nA EN.\r\n",
-            [{"old": "A EN.\r\n", "new": "A EN.\r\n\r\nB EN.\r\n"}],
+            [{"block_id": "block_0002", "new": "A EN.\r\n\r\nB EN.\r\n"}],
             b"Base EN.\r\n\r\nA EN.\r\n\r\nB EN.\r\n",
         ),
         (
             "Base.\n\nA.\n\nB.\n",
             "Base.\n",
             b"Base EN.\n\nB EN.\n",
-            [{"old": "\nB EN.\n", "new": ""}],
-            b"Base EN.\n",
+            [{"block_id": "block_0002", "new": ""}],
+            b"Base EN.\n\n",
         ),
     ],
 )
@@ -97,7 +97,7 @@ def test_invalid_patch_retries_once_and_never_falls_back():
 
     def invoke(request):
         calls.append(request)
-        return ModelCallResult(response([{"old": "ambiguous", "new": "x"}]), None, ())
+        return ModelCallResult(response([{"block_id": "unknown", "new": "x"}]), None, ())
 
     with pytest.raises(PartialUpdateError):
         translate_partial(
@@ -174,8 +174,8 @@ def test_runtime_partial_failure_does_not_use_legacy_or_full_translation(monkeyp
 def test_retry_repairs_invalid_patch_and_preserves_unicode_outside_changes():
     responses = iter(
         [
-            response([{"old": "absent", "new": "x"}]),
-            response([{"old": "Old.", "new": "New."}]),
+            response([{"block_id": "unknown", "new": "x"}]),
+            response([{"block_id": "block_0002", "new": "New.\n\n"}]),
         ]
     )
 
