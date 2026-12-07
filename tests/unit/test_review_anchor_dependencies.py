@@ -21,15 +21,9 @@ from ydbdoc_review_ng.scope import FileOperation, ScopeEntry, ScopeOrigin
 from ydbdoc_review_ng.translation import build_translation_request
 
 
-@pytest.mark.parametrize("dependency_ready", [False, True])
-def test_critic_dependency_validation_preserves_publication_and_checkpoint(dependency_ready):
-    sources = {
-        "a.md": b"# Metrics\n\n## Aggregation {#topic-aggregation}\n",
-        "b.md": b"# Diagnostics\n\nSee [aggregation](a.md#topic-aggregation).\n",
-        "c.md": b"# Independent\n",
-    }
+def anchor_review_fixture(sources, published):
     files = {(CURRENT, RU + name): value for name, value in sources.items()}
-    files[TARGET, EN + "c.md"] = sources["c.md"]
+    files.update({(TARGET, path): value for path, value in published.items()})
     content, reader = frozen_content(files, {RU + name: "modified" for name in sources})
     documents = []
     for name, source in sources.items():
@@ -37,7 +31,7 @@ def test_critic_dependency_validation_preserves_publication_and_checkpoint(depen
         entry = ScopeEntry(
             pair,
             source,
-            sources["c.md"] if name == "c.md" else None,
+            published.get(EN + name),
             ScopeOrigin.INITIAL,
             FileOperation.TRANSLATE,
             (PairKey(RepoPath(name)),),
@@ -75,10 +69,6 @@ def test_critic_dependency_validation_preserves_publication_and_checkpoint(depen
     )
     content.source.context = context
     content.source.source_pr = 61166
-    published = {EN + "c.md": sources["c.md"]}
-    if dependency_ready:
-        published.update({EN + "a.md": b"# Metrics\n", EN + "b.md": sources["b.md"]})
-        reader.files.update({(TARGET, path): value for path, value in published.items()})
     head = TARGET.commit_sha
     commits = []
 
@@ -102,6 +92,20 @@ def test_critic_dependency_validation_preserves_publication_and_checkpoint(depen
     content.publisher = GitPublicationAdapter(
         backend, content.publication_plan, content.validate_plan
     )
+    return content, snapshot, published, commits, lambda: head
+
+
+@pytest.mark.parametrize("dependency_ready", [False, True])
+def test_critic_dependency_validation_preserves_publication_and_checkpoint(dependency_ready):
+    sources = {
+        "a.md": b"# Metrics\n\n## Aggregation {#topic-aggregation}\n",
+        "b.md": b"# Diagnostics\n\nSee [aggregation](a.md#topic-aggregation).\n",
+        "c.md": b"# Independent\n",
+    }
+    published = {EN + "c.md": sources["c.md"]}
+    if dependency_ready:
+        published.update({EN + "a.md": b"# Metrics\n", EN + "b.md": sources["b.md"]})
+    content, snapshot, published, commits, current_head = anchor_review_fixture(sources, published)
     candidate = WorkflowCandidate(pack({EN + "a.md": None, EN + "b.md": None, **published}), None)
     failed = ModelCallResult(None, AttemptError.TRANSPORT, ())
     script = (
@@ -131,7 +135,95 @@ def test_critic_dependency_validation_preserves_publication_and_checkpoint(depen
         }
         assert unpack(review.final_candidate) == {EN + "a.md": None, EN + "b.md": None, **published}
         assert not commits
-        capture = content.review_checkpoint(snapshot, review, head)
+        capture = content.review_checkpoint(snapshot, review, current_head())
         assert capture.state.pending_paths == (RepoPath(EN + "a.md"), RepoPath(EN + "b.md"))
         assert capture.state.review_paths == capture.state.pending_paths
         assert capture.target_sha == TARGET.commit_sha
+
+
+def test_initial_partial_translation_defers_dependency_chain_and_checkpoints(monkeypatch, capsys):
+    from ydbdoc_review_ng.continuation import AcceptedDocument, AcceptedMap
+    from ydbdoc_review_ng.runtime_content import InvalidTranslationResponse
+
+    sources = {
+        "a.md": b"# Metrics\n\n## Aggregation {#topic-aggregation}\n",
+        "b.md": b"# Diagnostics {#details}\n\nSee [aggregation](a.md#topic-aggregation).\n",
+        "c.md": b"# Independent ready translation\n",
+        "d.md": b"# Next\n\nSee [details](b.md#details).\n",
+    }
+    content, snapshot, published, commits, current_head = anchor_review_fixture(
+        sources, {EN + "c.md": b"# Old independent translation\n"}
+    )
+    content.plans = replace(
+        content.plans, preparation=replace(content.plans.preparation, for_translation=True)
+    )
+
+    def translate(document, **kwargs):
+        path = document.entry.pair.target_path
+        if path.value == EN + "a.md":
+            raise InvalidTranslationResponse()
+        return AcceptedMap(path, ()), AcceptedDocument(path, document.source.decode())
+
+    monkeypatch.setattr(content, "_translate_document", translate)
+    candidate = content._translate_documents(content.plans, content.documents, (), ())
+    assert unpack(candidate.content) == {
+        EN + "a.md": None,
+        EN + "b.md": None,
+        EN + "c.md": sources["c.md"],
+        EN + "d.md": None,
+    }
+    content.validate_candidate(snapshot, candidate)
+    content.publisher.publish(snapshot, candidate)
+    assert published == {EN + "c.md": sources["c.md"]}
+    assert len(commits) == 1
+    traces = capsys.readouterr().err
+    assert traces.count('"code":"blocked_dependency"') == 2
+
+    failed = ModelCallResult(None, AttemptError.TRANSPORT, ())
+    content.models = FifoModels(
+        [
+            failed,
+            failed,
+            failed,
+            failed,
+            json.dumps({"files": {EN + "c.md": sources["c.md"].decode()}}),
+            failed,
+            failed,
+            json.dumps({"verdict": "GREEN", "findings": []}),
+        ]
+    )
+    review = content.review(snapshot, candidate)
+    assert review.final.verdict is Verdict.RED
+    assert unpack(review.final_candidate) == unpack(candidate.content)
+    capture = content.review_checkpoint(snapshot, review, current_head())
+    expected_pending = tuple(RepoPath(EN + name) for name in ("a.md", "b.md", "d.md"))
+    assert capture.state.pending_paths == expected_pending
+    assert capture.state.review_paths == expected_pending
+    assert capture.target_sha == current_head()
+    assert published == {EN + "c.md": sources["c.md"]}
+    assert len(commits) == 1
+
+
+def test_ready_dependency_missing_anchor_is_not_deferred(monkeypatch):
+    from ydbdoc_review_ng.continuation import AcceptedDocument, AcceptedMap
+    from ydbdoc_review_ng.quality import QualityInputError
+
+    sources = {
+        "a.md": b"# Metrics\n\n## Aggregation {#topic-aggregation}\n",
+        "b.md": b"# Diagnostics\n\nSee [aggregation](a.md#topic-aggregation).\n",
+    }
+    content, _snapshot, published, commits, _current_head = anchor_review_fixture(sources, {})
+    content.plans = replace(
+        content.plans, preparation=replace(content.plans.preparation, for_translation=True)
+    )
+
+    def translate(document, **kwargs):
+        path = document.entry.pair.target_path
+        value = "# Missing anchor\n" if path.value == EN + "a.md" else document.source.decode()
+        return AcceptedMap(path, ()), AcceptedDocument(path, value)
+
+    monkeypatch.setattr(content, "_translate_document", translate)
+    with pytest.raises(QualityInputError, match="translation_link_target_anchor_missing"):
+        content._translate_documents(content.plans, content.documents, (), ())
+    assert not published
+    assert not commits

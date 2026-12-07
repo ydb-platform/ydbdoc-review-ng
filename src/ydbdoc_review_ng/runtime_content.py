@@ -1215,6 +1215,13 @@ class RuntimeContent:
     def _require_in_flight_target_anchors(
         self, files: Mapping[str, bytes | None], /
     ) -> None:
+        if self._blocked_in_flight_target_anchors(files):
+            raise QualityInputError("translation_link_target_anchor_missing")
+
+    def _blocked_in_flight_target_anchors(
+        self, files: Mapping[str, bytes | None], /
+    ) -> set[str]:
+        blocked: set[str] = set()
         in_flight = {document.entry.pair.target_path for document in self.documents}
         for document in self.documents:
             if files.get(document.entry.pair.target_path.value) is None:
@@ -1271,8 +1278,12 @@ class RuntimeContent:
                 if linked_target not in in_flight:
                     continue
                 candidate = files.get(linked_target.value)
-                if candidate is None or parsed.fragment not in markdown_anchors(candidate):
+                if candidate is None:
+                    blocked.add(document.entry.pair.target_path.value)
+                elif parsed.fragment not in markdown_anchors(candidate):
+                    # A completed but invalid target is not a pending dependency.
                     raise QualityInputError("translation_link_target_anchor_missing")
+        return blocked
 
     def prepare_source(
         self, snapshot: ImmutableRunSnapshot, /, *, translate: bool = True
@@ -2443,7 +2454,23 @@ class RuntimeContent:
                 sorted(accepted_full, key=lambda item: item.target_path.value)
             )
         self.pending_translation_paths = ()
-        return self.assemble_documents(plans, self.accepted_documents, self.accepted_maps)
+        candidate = self.assemble_documents(plans, self.accepted_documents, self.accepted_maps)
+        files = unpack(candidate.content)
+        # Every pass demotes at least one non-null document, so dependency chains
+        # converge in at most len(self.documents) passes. Never publish broken
+        # dependents: explicit nulls go through critic and the normal checkpoint.
+        while blocked := self._blocked_in_flight_target_anchors(files):
+            for path in sorted(blocked):
+                files[path] = None
+                write_trace(
+                    "translation",
+                    "document_assembly",
+                    "retry",
+                    article=path,
+                    stage="publication_gates",
+                    code="blocked_dependency",
+                )
+        return WorkflowCandidate(pack(files), candidate.review_context)
 
     def load_verification_candidate(self, snapshot: ImmutableRunSnapshot, /) -> WorkflowCandidate:
         self.accepted_documents = ()
