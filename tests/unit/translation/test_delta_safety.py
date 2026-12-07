@@ -274,3 +274,30 @@ def test_arbiter_warning_with_bad_location_cannot_become_green():
     )
     with pytest.raises(CriticResponseError):
         parse_pr_arbiter_response(raw, target_files={"en/a.md": b"Actual text.\n"})
+
+
+def test_model_gets_masked_before_after_and_actionable_scope_retry():
+    old = b"# H\n\nOld.\n\n```sql\nSELECT 1;\n```\n"
+    new = old.replace(b"Old.", b"New.").replace(b"SELECT 1;", b"SELECT 2;")
+    calls = []
+
+    def invoke(request):
+        evidence = json.loads(request.prompt.split("Evidence: ", 1)[1])
+        assert "Old." in evidence["source_before"]
+        assert "New." in evidence["source_current"]
+        assert "SELECT 1;" not in request.prompt
+        assert "SELECT 2;" not in request.prompt
+        calls.append(request)
+        if len(calls) == 1:
+            return ModelCallResult(
+                json.dumps({"replacements": [{"old": "Old.", "new": "New.\n\nHistorical prose."}]}),
+                None,
+                (),
+            )
+        assert "added unrelated paragraphs" in request.prompt
+        return ModelCallResult(
+            json.dumps({"replacements": [{"old": "Old.", "new": "New."}]}), None, ()
+        )
+
+    assert translate(old, new, old, invoke) == new
+    assert len(calls) == 2

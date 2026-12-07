@@ -2925,7 +2925,12 @@ class RuntimeContent:
                     model=self.model,
                     invoke=self.models.invoke,
                 )
-            except PartialUpdateError:
+            except PartialUpdateError as error:
+                write_trace(
+                    "translation", "document_assembly", "fail",
+                    article=entry.pair.target_path.value,
+                    stage="partial_update", code=str(error).split(".", 1)[0],
+                )
                 # Do not fall back to append-only or unanchored-deletion heuristics.
                 raise InvalidTranslationResponse("partial_translation_patch_invalid") from None
 

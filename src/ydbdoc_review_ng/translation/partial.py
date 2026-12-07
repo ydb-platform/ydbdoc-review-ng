@@ -35,8 +35,13 @@ from CURRENT TARGET. A typo, grammar correction, or rewording of that old paragr
 requires NO target change. New meaning is not permission to synchronize old gaps.
 Only translate genuinely inserted source prose and update corresponding EXISTING
 target prose. When the target counterpart is absent, skip that source modification.
-Return an empty replacements array only when all source changes are already
-represented correctly. If correspondence cannot be established, do not guess.
+Python has ALREADY copied corresponding changed code into CURRENT TARGET. Token
+changes in source_delta describe that completed work, not replacements you must make.
+Return an empty replacements array when no IN-SCOPE prose changes remain. This is
+also correct when the only prose change is spelling/grammar in an old source
+paragraph whose target counterpart is absent. Never fill such historical gaps.
+Compare source_before and source_current to distinguish old context from new prose.
+If correspondence cannot be established, do not guess.
 """
 
 
@@ -110,7 +115,15 @@ def translate_partial(
             and not protected.historical_missing
         ):
             return protected.target
-        before, after = source_before.decode("utf-8"), source_after.decode("utf-8")
+        before, after = protected.before.decode("utf-8"), protected.after.decode("utf-8")
+        before_lines, after_lines = before.splitlines(keepends=True), after.splitlines(keepends=True)
+        before_context = "\n...\n".join(
+            "".join(before_lines[max(0, i - 3) : j + 3])
+            for tag, i, j, _a, _b in difflib.SequenceMatcher(
+                a=before_lines, b=after_lines, autojunk=False
+            ).get_opcodes()
+            if tag != "equal"
+        )
         evidence = json.dumps(
             {
                 "source_locale": source_locale,
@@ -120,7 +133,8 @@ def translate_partial(
                         before.splitlines(keepends=True), after.splitlines(keepends=True)
                     )
                 ),
-                "source_current": protected.after.decode("utf-8"),
+                "source_before": before_context,
+                "source_current": after,
                 "current_target": protected.masked_target.decode("utf-8"),
                 "required_new_code": [protected.token(b).decode() for b in protected.missing],
                 "historical_code_not_to_insert": [
@@ -206,4 +220,11 @@ def translate_partial(
             return candidate
         except PartialUpdateError as error:
             problem = str(error)
+            if problem == "unrelated_prose_insertion":
+                problem += (
+                    ". Your previous response added unrelated paragraphs. Remove those "
+                    "insertions; preserve the target introduction and historical omissions. "
+                    "Return an empty replacements array if only already-copied code and "
+                    "source spelling/grammar corrections remain"
+                )
     raise PartialUpdateError(problem)
