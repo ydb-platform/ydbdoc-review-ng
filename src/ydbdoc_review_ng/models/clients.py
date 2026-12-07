@@ -6,6 +6,8 @@ import hashlib
 import http.client
 import json
 import re
+import socket
+import ssl
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping
@@ -38,6 +40,7 @@ from ydbdoc_review_ng.models.types import (
     YandexCredentials,
     mutable_json,
 )
+from ydbdoc_review_ng.trace import write_trace
 
 NATIVE_ENDPOINT = "https://llm.api.cloud.yandex.net/foundationModels/v1/completion"
 OPENAI_ENDPOINT = "https://ai.api.cloud.yandex.net/v1/chat/completions"
@@ -74,7 +77,23 @@ class UrllibTransport:
         except urllib.error.HTTPError as error:
             return HttpResponse(error.code, _read_response(error))
         except (OSError, urllib.error.URLError) as error:
+            write_trace("model", "transport", "fail", code=_transport_failure_code(error))
             raise TransportFailure(error, retryable=True) from None
+
+
+def _transport_failure_code(error: OSError) -> str:
+    # Never emit exception messages, dynamic class names, or request data.
+    reason = error.reason if isinstance(error, urllib.error.URLError) else error
+    for kind, code in (
+        (TimeoutError, "timeout"),
+        (ConnectionResetError, "connection_reset"),
+        (ConnectionRefusedError, "connection_refused"),
+        (socket.gaierror, "dns"),
+        (ssl.SSLError, "tls"),
+    ):
+        if isinstance(reason, kind):
+            return code
+    return "unknown"
 
 
 class _ParsedResponse:
