@@ -209,3 +209,89 @@ def test_create_runtime_validates_candidate_without_diplodoc(monkeypatch, tmp_pa
 
     assert events == ["candidate"]
     runtime.shutdown()
+
+
+@pytest.mark.parametrize("stage", ["credentials", "driver_wait", "session_pool", "query"])
+def test_sdk_failure_reports_only_allowlisted_stage_class_and_status(monkeypatch, capsys, stage):
+    import json
+
+    from ydbdoc_review_ng.persistence import PersistenceError
+
+    class ConnectionFailure(Exception):
+        status = SimpleNamespace(name="CONNECTION_FAILURE")
+
+    def fail(*args, **kwargs):
+        raise ConnectionFailure("private endpoint, token, service-account key and query payload")
+
+    sdk = SimpleNamespace(
+        Driver=lambda **kwargs: SimpleNamespace(
+            wait=fail if stage == "driver_wait" else lambda **kw: None
+        ),
+        QuerySessionPool=fail
+        if stage == "session_pool"
+        else lambda driver: SimpleNamespace(execute_with_retries=fail),
+        AccessTokenCredentials=fail if stage == "credentials" else lambda token: object(),
+        PrimitiveType=SimpleNamespace(Utf8="Utf8"),
+        TypedValue=lambda value, value_type: value,
+    )
+    monkeypatch.setitem(sys.modules, "ydb", sdk)
+
+    with pytest.raises(PersistenceError, match="^YDB query execution failed$"):
+        SDKExecutor("private endpoint", "private database", "private token").execute(
+            "private query", {"private_parameter": "private payload"}
+        )
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "private" not in captured.err
+    assert json.loads(captured.err.removeprefix("YDBDOC_TRACE ")) == {
+        "component": "ydb_sdk",
+        "operation": "execute",
+        "status": "fail",
+        "stage": stage,
+        "error_type": "ConnectionFailure",
+        "code": "CONNECTION_FAILURE",
+    }
+
+
+@pytest.mark.parametrize("status", [SimpleNamespace(name="secret_status"), ["secret_status"]])
+def test_sdk_unknown_error_metadata_never_leaks(monkeypatch, capsys, status):
+    from ydbdoc_review_ng.persistence import PersistenceError
+
+    error_class = type("secret_exception_class", (Exception,), {"status": status})
+
+    def fail(*args, **kwargs):
+        raise error_class("secret_message")
+
+    monkeypatch.setitem(sys.modules, "ydb", SimpleNamespace(AccessTokenCredentials=fail))
+    with pytest.raises(PersistenceError, match="^YDB query execution failed$"):
+        SDKExecutor("secret_endpoint", "secret_database", "secret_token").execute(
+            "secret_query", {}
+        )
+    captured = capsys.readouterr()
+    assert "secret" not in captured.out + captured.err
+    assert '"error_type":"UnknownError"' in captured.err
+    assert '"code":"unknown"' in captured.err
+
+
+def test_sdk_broken_status_descriptor_preserves_sanitized_failure(monkeypatch, capsys):
+    from ydbdoc_review_ng.persistence import PersistenceError
+
+    class ConnectionFailure(Exception):
+        @property
+        def status(self):
+            raise ValueError("secret descriptor payload")
+
+        def __str__(self):
+            raise AssertionError("exception messages must not be inspected")
+
+    def fail(*args, **kwargs):
+        raise ConnectionFailure()
+
+    monkeypatch.setitem(sys.modules, "ydb", SimpleNamespace(AccessTokenCredentials=fail))
+    with pytest.raises(PersistenceError, match="^YDB query execution failed$"):
+        SDKExecutor("endpoint", "database", "token").execute("query", {})
+    captured = capsys.readouterr()
+    assert "secret" not in captured.out + captured.err
+    assert '"error_type":"ConnectionFailure"' in captured.err
+    assert '"code":"unknown"' in captured.err
