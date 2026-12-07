@@ -550,6 +550,10 @@ def review_pr(
             corrected.update(chunk_corrected)
             if on_successful_critic_chunk is not None:
                 on_successful_critic_chunk(chunk_corrected)
+            # A validated, published recovery must receive an independent arbiter
+            # verdict instead of retaining the initial missing-target finding.
+            if unreviewed.get(target_path) == "missing":
+                del unreviewed[target_path]
             continue
 
         # TOC §3.6: run_tool_critic_chunk already retried the full session once.
