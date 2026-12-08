@@ -199,7 +199,7 @@ def test_report_links_current_hunk_and_rejects_fabricated_anchor():
     path = "ydb/docs/en/topic.md"
     diff = ReviewDiff("a" * 40, "b" * 40, "c" * 40, {}, [
         {"filename": path, "patch": "@@ -12 +12 @@\n-old\n+typoo"}])
-    finding = {"path": path, "line": 12, "problem": "Typo.", "proof": "`typoo`", "original": "typoo", "correction": "typo"}
+    finding = {"path": path, "line": 12, "problem": "Typo.", "proof": "`typoo`", "original": "typoo", "correction_kind": "replacement", "correction": "typo"}
     args = {"summary": "One typo.", "checked": "The changed line.", "findings": [finding], "gaps": []}
     report = finish(diff, args, [])
     assert f"/blob/{diff.head_sha}/{path}#L12" in report["markdown"]
@@ -359,7 +359,7 @@ def test_structured_suggestion_renders_as_a_code_block(correction):
         {"filename": path, "patch": "@@ -12 +12 @@\n-old\n+typoo"}])
     result = finish(diff, {"summary": "One typo.", "checked": "Changed line.", "gaps": [],
                           "findings": [{"path": path, "line": 12, "problem": "Typo.",
-                                        "proof": "typoo", "original": "typoo", "correction": correction}]}, [])
+                                        "proof": "typoo", "original": "typoo", "correction_kind": "replacement", "correction": correction}]}, [])
     fences = [t for t in MarkdownIt().parse(result["markdown"]) if t.type == "fence"]
     assert len(fences) == 1
     expected = "        typo\n" if correction.startswith("        ") else "typo\n"
@@ -447,7 +447,9 @@ def test_retryable_model_failure_resumes_same_turn_with_new_budget(failure, monk
     diff = ReviewDiff("a" * 40, "b" * 40, "c" * 40, {}, [])
     result = review_pr(diff, _github(lambda *_: None), model)
     assert "Recovered review" in result["markdown"]
-    assert len(wires) == 3 and wires[1] == wires[2]
+    assert len(wires) == 3
+    assert wires[1]["messages"] == wires[2]["messages"]
+    assert wires[2]["max_tokens"] == (16384 if failure == "non_final" else 8192)
     assert wires[2]["messages"][-1]["role"] == "tool"
     assert [e.kind for e in events] == ["reserved", "settled"] * 3
 
@@ -472,3 +474,48 @@ def test_model_retries_are_bounded_and_do_not_retry_permanent_errors(status, exp
     with pytest.raises(ReviewError, match="model_error"):
         review_pr(ReviewDiff("a" * 40, "b" * 40, "c" * 40, {}, []), _github(lambda *_: None), model)
     assert len(calls) == expected_calls
+
+
+def test_truncated_reasoning_grows_output_budget_without_losing_context(monkeypatch):
+    import time
+    from decimal import Decimal
+
+    from ydbdoc_review_ng.models import HttpResponse, YandexCredentials
+    from ydbdoc_review_ng.policy_review.budget import RunBudget
+    from ydbdoc_review_ng.policy_review.model import BudgetedPolicyModel
+    from ydbdoc_review_ng.policy_review.types import ReviewDiff
+
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    wires, events = [], []
+    def transport(request):
+        wire = json.loads(request.body)
+        wires.append(wire)
+        assert events[-1].kind == "reserved"
+        if wire["max_tokens"] < 32768:
+            return HttpResponse(200, json.dumps({"choices": [{"finish_reason": "length",
+                "message": {"content": "", "reasoning_content": "private reasoning"}}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": wire["max_tokens"],
+                          "completion_tokens_details": {"reasoning_tokens": wire["max_tokens"]}}}).encode())
+        return json_reply("Finished after truncation")
+    model = BudgetedPolicyModel(YandexCredentials("secret", "test"), transport,
+                               RunBudget(Decimal(500), events.append), lambda _: None)
+    result = review_pr(ReviewDiff("a" * 40, "b" * 40, "c" * 40, {}, []), _github(lambda *_: None), model)
+    assert "Finished after truncation" in result["markdown"]
+    assert [w["max_tokens"] for w in wires] == [8192, 16384, 32768]
+    assert all(w["messages"] == wires[0]["messages"] for w in wires)
+    assert "private reasoning" not in json.dumps(wires)
+    assert [e.kind for e in events] == ["reserved", "settled"] * 3
+
+
+def test_process_advice_is_never_rendered_as_replacement():
+    from ydbdoc_review_ng.policy_review.agent import finish
+    from ydbdoc_review_ng.policy_review.types import ReviewDiff
+    path = "ydb/docs/en/core/test.md"
+    diff = ReviewDiff("a" * 40, "b" * 40, "c" * 40, {}, [
+        {"filename": path, "patch": "@@ -1 +1 @@\n-old\n+new"}])
+    finding = {"path": path, "line": 1, "original": "new", "problem": "Merge dependency",
+               "proof": "PR description", "correction_kind": "advice",
+               "correction": "Merge the prerequisite PR first; keep this text unchanged."}
+    result = finish(diff, {"summary": "Review", "findings": [finding], "checked": "Diff", "gaps": []}, [])
+    assert "Merge the prerequisite PR first" in result["markdown"]
+    assert "```suggestion" not in result["markdown"]

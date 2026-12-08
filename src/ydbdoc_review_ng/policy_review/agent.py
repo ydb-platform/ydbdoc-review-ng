@@ -6,15 +6,16 @@ import json
 import re
 import time
 from collections.abc import Iterator
+from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path, PurePosixPath
 from typing import Any, cast
 from urllib.parse import quote
 
 from ydbdoc_review_ng.domain import ModelRole
-from ydbdoc_review_ng.models import ModelRequest
+from ydbdoc_review_ng.models import AttemptError, ModelRequest
 from ydbdoc_review_ng.models.configuration import DEEPSEEK_PRICE, PRODUCTION_MODEL
-from ydbdoc_review_ng.models.types import FrozenJson
+from ydbdoc_review_ng.models.types import FrozenJson, mutable_json
 from ydbdoc_review_ng.policy_review.github import ReviewGitHub
 from ydbdoc_review_ng.policy_review.model import BudgetedPolicyModel
 from ydbdoc_review_ng.policy_review.types import (
@@ -43,7 +44,7 @@ def _function(name: str, description: str, properties: dict[str, Any]) -> dict[s
 STRING = {"type": "string"}
 INTEGER = {"type": "integer", "minimum": 1}
 SOURCE = {"path": STRING, "revision": {"enum": ["base", "head"], "type": "string"}}
-FINDING = {"path": STRING, "line": INTEGER, "original": {**STRING, "description": "Exact complete HEAD line at this number, including indentation. Copy from head_changed_lines. Never quote a neighboring context line."}, "problem": STRING, "proof": STRING, "correction": {**STRING, "description": "The exact replacement fixing every claimed defect. No notes about unrelated or unchanged lines."}}
+FINDING = {"path": STRING, "line": INTEGER, "original": {**STRING, "description": "Exact complete HEAD line at this number, including indentation. Copy from head_changed_lines. Never quote a neighboring context line."}, "problem": STRING, "proof": STRING, "correction_kind": {"type": "string", "enum": ["replacement", "advice"], "description": "replacement only for exact new source text; advice for merge order, questions or decisions."}, "correction": {**STRING, "description": "For replacement: exact source text only. For advice: explain the required decision or action, never a suggestion block."}}
 TOOLS = [
     _function("read_file", "Read a repository file at HEAD or base tip, inclusive line window (1–120 lines).",
               {**SOURCE, "start_line": INTEGER, "end_line": INTEGER}),
@@ -202,7 +203,12 @@ def finish(diff: ReviewDiff, args: dict[str, Any], gaps: list[str]) -> dict[str,
         if finding.get("original") != source_lines[line]:
             raise ReviewError("finding_original_does_not_match_head")
         correction = _string(finding["correction"])
-        if not re.search(r"(?m)^ {0,3}(?:`{3,}|~{3,})", correction):
+        correction_kind = finding.get("correction_kind", "advice")
+        if correction_kind not in {"replacement", "advice"}:
+            raise ReviewError("invalid_correction_kind")
+        if correction_kind == "advice" and re.search(r"(?m)^ {0,3}`{3,}suggestion", correction):
+            raise ReviewError("advice_must_not_be_suggestion")
+        if correction_kind == "replacement" and not re.search(r"(?m)^ {0,3}(?:`{3,}|~{3,})", correction):
             ending = "" if correction.endswith("\n") else "\n"
             correction = "```suggestion\n" + correction + ending + "```"
         url = f"https://github.com/ydb-platform/ydb/blob/{diff.head_sha}/{quote(path)}#L{line}"
@@ -260,7 +266,7 @@ def review_pr(diff: ReviewDiff, github: ReviewGitHub, model: BudgetedPolicyModel
         if not final_only and (turn_number == MAX_TURNS - 1 or available < upper_bound * Decimal("1.5")):
             final_only = True
             # Finish while one bounded answer still fits. The normal reservation remains mandatory.
-            gaps.append("Дальнейшее чтение остановлено для завершения отчёта в пределах лимита.")
+            gaps.append("Дальнейшее чтение остановлено для завершения отчёта: достигнут лимит шагов или оставшегося бюджета.")
             messages.append({"role": "user", "content": (
                 "Return the final review as the required JSON object now. No more reading tools are available. "
                 "Each finding must include original: the exact changed HEAD line from head_changed_lines. "
@@ -279,6 +285,16 @@ def review_pr(diff: ReviewDiff, github: ReviewGitHub, model: BudgetedPolicyModel
             turn = model.invoke(request)
             if turn.status != "retryable_model_error" or attempt == 2:
                 break
+            if turn.failure is AttemptError.NON_FINAL:
+                request = replace(
+                    request, max_output_tokens=min((request.max_output_tokens or MAX_OUTPUT_TOKENS) * 2, 32768),
+                    schema=cast(FrozenJson, mutable_json(request.schema)),
+                    tools=cast(FrozenJson, mutable_json(request.tools)),
+                    messages=cast(FrozenJson, mutable_json(request.messages)),
+                )
+                expanded = model.prepare_request(request)
+                if len(expanded.body) > MAX_WIRE or expanded.max_tokens < (request.max_output_tokens or MAX_OUTPUT_TOKENS):
+                    raise ReviewError("model_context_limit_exceeded")
             print(f"pr-review retrying model turn {turn_number + 1}, attempt {attempt + 2}/3", flush=True)
             time.sleep(2 ** (attempt + 1))
         if turn.status != "ok":

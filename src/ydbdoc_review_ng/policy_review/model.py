@@ -33,6 +33,7 @@ class PolicyModelResult:
     status: str
     tool_calls: tuple[ModelToolCall, ...] = ()
     reasoning_content: str | None = field(default=None, repr=False)
+    failure: AttemptError | None = None
 
 
 class BudgetedPolicyModel:
@@ -131,4 +132,5 @@ class BudgetedPolicyModel:
             or result.failure is AttemptError.HTTP_STATUS
             and result.attempts[-1].http_status in {429, 500, 502, 503, 504}
         )
-        return PolicyModelResult(None, "retryable_model_error" if retryable else "model_error")
+        return PolicyModelResult(None, "retryable_model_error" if retryable else "model_error",
+                                 failure=result.failure)
