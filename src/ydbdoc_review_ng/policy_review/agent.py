@@ -193,6 +193,7 @@ def finish(diff: ReviewDiff, args: dict[str, Any], gaps: list[str]) -> dict[str,
     findings = args["findings"]
     if not isinstance(findings, list) or len(findings) > 40 or not isinstance(args["gaps"], list):
         raise ReviewError("invalid_report")
+    inline_comments = []
     for finding in findings:
         path, line = repo_path(finding["path"]), finding["line"]
         row = next((r for r in diff.files if r["filename"] == path), {})
@@ -212,20 +213,28 @@ def finish(diff: ReviewDiff, args: dict[str, Any], gaps: list[str]) -> dict[str,
             ending = "" if correction.endswith("\n") else "\n"
             correction = "```suggestion\n" + correction + ending + "```"
         url = f"https://github.com/ydb-platform/ydb/blob/{diff.head_sha}/{quote(path)}#L{line}"
-        parts.append(f"### [{path}:{line}]({url})\n\n" + _string(finding["problem"])
-                     + "\n\nПруф: " + _string(finding["proof"])
-                     + "\n\nИсправление:\n\n" + correction)
+        comment_body = (_string(finding["problem"]) + "\n\nПруф: " + _string(finding["proof"])
+                        + "\n\nИсправление:\n\n" + correction)
+        inline_comments.append({"path": path, "line": line, "side": "RIGHT", "body": comment_body})
+        parts.append(f"### [{path}:{line}]({url})\n\n" + comment_body)
     if not findings:
         parts.append("Замечаний нет.")
-    parts.extend(["### Что проверено", _string(args["checked"])])
+    review_parts = [*parts[:2], f"Замечаний: **{len(findings)}**. Подробности в комментариях к строкам."
+                    if findings else "Замечаний нет."]
+    details = ["### Что проверено", _string(args["checked"])]
+    parts.extend(details)
+    review_parts.extend(details)
     limitations = [*map(_string, args["gaps"]), *gaps]
     if limitations:
-        parts.extend(["### Что осталось непроверенным", "\n".join("- " + g for g in limitations)])
+        details = ["### Что осталось непроверенным", "\n".join("- " + g for g in limitations)]
+        parts.extend(details)
+        review_parts.extend(details)
     markdown = "\n\n".join(parts)
     if len(markdown) > 50000:
         raise ReviewError("report_too_large")
     return {"status": "incomplete" if limitations else "findings" if findings else "clean",
-            "markdown": markdown, "findings": findings}
+            "markdown": markdown, "findings": findings,
+            "review_markdown": "\n\n".join(review_parts), "inline_comments": inline_comments}
 
 
 def review_pr(diff: ReviewDiff, github: ReviewGitHub, model: BudgetedPolicyModel) -> dict[str, object]:

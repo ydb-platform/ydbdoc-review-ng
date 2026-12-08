@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from ydbdoc_review_ng.policy_review import commands
-from ydbdoc_review_ng.policy_review.agent import SKILL
+from ydbdoc_review_ng.policy_review.agent import SKILL, patch_lines
 from ydbdoc_review_ng.policy_review.runtime import prepare_review
 
 from .runtime_fakes import MemoryStore
@@ -45,8 +45,8 @@ def fixture_changes(fixture):
     return rows, bodies
 
 
-@pytest.mark.parametrize("model_failure", [False, True])
-def test_action_runs_full_public_pr_with_ordered_policy_on_exact_wires(tmp_path, monkeypatch, model_failure):
+@pytest.mark.parametrize("model_failure,with_finding", [(False, False), (False, True), (True, False)])
+def test_action_runs_full_public_pr_with_ordered_policy_on_exact_wires(tmp_path, monkeypatch, model_failure, with_finding):
     spec = importlib.util.spec_from_file_location("trusted_review", ROOT / "scripts/run_policy_review.py")
     launcher = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(launcher)
@@ -132,8 +132,15 @@ def test_action_runs_full_public_pr_with_ordered_policy_on_exact_wires(tmp_path,
                                               "start_line": 1, "end_line": 4}))
         replies = [json.loads(m["content"]) for m in wire["messages"] if m["role"] == "tool"]
         assert replies[-1]["revision"] == head and replies[-1]["lines"][0][0] == 1
+        findings = []
+        if with_finding:
+            line, original = next((new, text) for kind, _, new, text in patch_lines(rows[0]["patch"])
+                                  if kind == "+")
+            findings = [{"path": path, "line": line, "original": original,
+                         "problem": "Уточнить термин.", "proof": "Контрольный глоссарий.",
+                         "correction_kind": "replacement", "correction": "Исправленный термин."}]
         return tools_reply(("finish_review", {
-            "summary": "Контрольный прогон PR 60931.", "findings": [],
+            "summary": "Контрольный прогон PR 60931.", "findings": findings,
             "checked": "18 diff, политика и выбранный фрагмент.", "gaps": ["Предпросмотр."]}))
     monkeypatch.setattr(launcher, "action_revision", lambda *_: "f" * 40)
     monkeypatch.setattr(commands, "ReviewHTTP", lambda *_, **kwargs: api)
@@ -155,7 +162,15 @@ def test_action_runs_full_public_pr_with_ordered_policy_on_exact_wires(tmp_path,
     report = store.reports["github-run:314:1"]
     assert report["execution"] == "trusted-action-host" and report["runtime_revision"] == "f" * 40
     assert report["status"] == "incomplete" and report["head_sha"] == head
-    assert len(writes) == 2 and writes[1][0].endswith("/issues/60931/comments")
+    assert len(writes) == 2 and writes[1][0].endswith("/pulls/60931/reviews")
     assert "Контрольный прогон PR 60931." in writes[1][1]["body"]
     assert "Оценка стоимости по тарифу: **0.08 RUB**" in writes[1][1]["body"]
+    published = writes[1][1]
+    assert published["event"] == "COMMENT" and published["commit_id"] == head
+    assert len(published["comments"]) == int(with_finding)
+    if with_finding:
+        comment = published["comments"][0]
+        assert comment["path"] == path and comment["side"] == "RIGHT"
+        assert "```suggestion\nИсправленный термин.\n```" in comment["body"]
+        assert "Уточнить термин." not in published["body"]
     print("Offline PR 60931 wire bytes", wires, "reservations RUB", reserves)

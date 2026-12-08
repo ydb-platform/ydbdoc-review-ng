@@ -126,7 +126,7 @@ def main(argv: list[str] | None = None) -> int:
                 store.finish(pr, owner, report)
                 if github.read_pr(pr).head_sha == head:
                     github.publish(pr, head, summary(report),
-                                   review_conclusion(report))
+                                   review_conclusion(report), comments=report.get("inline_comments"))
             return 0
         if args.mode in {"prepare", "gate"}:
             directory = Path(args.directory)
@@ -193,7 +193,7 @@ def main(argv: list[str] | None = None) -> int:
             public_limit = "некорректен или не задан"
         report.setdefault("limit_rub", public_limit)
         github.publish(preparation.trigger.pr, preparation.trigger.head_sha, summary(report),
-                       review_conclusion(report))
+                       review_conclusion(report), comments=report.get("inline_comments"))
         return int(review_conclusion(report) == "failure")
     except Exception as error:  # noqa: BLE001 - no event/file/secret data in public diagnostics.
         code = error.code if isinstance(error, ReviewError) else "infrastructure_error"

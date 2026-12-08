@@ -163,7 +163,7 @@ def summary(report: Mapping[str, Any]) -> str:
     status = html.escape(str(report.get("status", "infrastructure_error")))
     cost = report.get("cost_rub")
     estimate = f"{Decimal(str(cost)):.2f} RUB" if cost is not None else "неизвестна"
-    parts = [str(report.get("markdown") or f"Состояние проверки: **{status}**."),
+    parts = [str(report.get("review_markdown") or report.get("markdown") or f"Состояние проверки: **{status}**."),
              f"Оценка стоимости по тарифу: **{estimate}**. "
              + "Лимит: " + html.escape(str(report.get("limit_rub", "не задан"))) + " RUB."]
     if review_conclusion(report) == "failure":

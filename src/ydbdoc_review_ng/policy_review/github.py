@@ -243,7 +243,8 @@ class ReviewGitHub:
                                         "rules_sha": rules_revision, "rules": rules,
                                         "files": changes, "context": context})
 
-    def publish(self, pr: int, head: str, body: str, conclusion: str) -> None:
+    def publish(self, pr: int, head: str, body: str, conclusion: str, *,
+                comments: list[dict[str, Any]] | None = None) -> None:
         if self.read_pr(pr).head_sha != head:
             raise ReviewError("superseded")
         self._checks("POST", PREFIX + "/check-runs", {
@@ -251,9 +252,38 @@ class ReviewGitHub:
             "status": "completed", "conclusion": conclusion,
             "output": {"title": "Проверка документации YDB", "summary": body[:60000]},
         })
+        fresh = []
+        if comments:
+            # Only our bot's exact comments on this commit count as duplicates.
+            existing = set()
+            for page in range(1, 101):
+                batch = self._read("GET", PREFIX + f"/pulls/{pr}/comments?per_page=100&page={page}", None)
+                if not isinstance(batch, list) or any(not isinstance(c, dict) for c in batch):
+                    raise ReviewError("review_comments_invalid")
+                for c in batch:
+                    if (c.get("user", {}).get("login") == "github-actions[bot]"
+                            and c.get("commit_id") == head and c.get("side", "RIGHT") == "RIGHT"):
+                        existing.add((c.get("path"), c.get("line"), c.get("body")))
+                if len(batch) < 100:
+                    break
+            else:
+                raise ReviewError("review_comment_inventory_incomplete")
+            for comment in comments:
+                marked = {**comment, "body": "<!-- ydbdoc-policy-review:inline:v1 -->\n\n" + comment["body"]}
+                key = (marked["path"], marked["line"], marked["body"])
+                if key not in existing:
+                    fresh.append(marked)
+                    existing.add(key)
         marker = "<!-- ydbdoc-policy-review:v1 -->"
         if self.read_pr(pr).head_sha != head:
             raise ReviewError("superseded")
         public_body = marker + "\n\nПроверенный SHA: `" + head + "`.\n\n" + body
-        # Keep each run visible in the PR timeline and preserve earlier reports.
-        self._publish("POST", PREFIX + f"/issues/{pr}/comments", {"body": public_body})
+        # Each run gets a new summary; existing discussions and manual drafts are untouched.
+        if comments is not None:
+            public_body += f"\n\nНовых комментариев к строкам: {len(fresh)}; пропущено дублей: {len(comments) - len(fresh)}."
+            self._publish("POST", PREFIX + f"/pulls/{pr}/reviews", {
+                "commit_id": head, "event": "COMMENT", "body": public_body, "comments": fresh,
+            })
+        else:
+            # Technical failures and reports saved by older versions have no inline payload.
+            self._publish("POST", PREFIX + f"/issues/{pr}/comments", {"body": public_body})
