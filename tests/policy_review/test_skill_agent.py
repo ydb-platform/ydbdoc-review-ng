@@ -412,3 +412,63 @@ def test_invalid_final_quote_is_repaired_before_a_report_can_be_returned():
     assert len(wires) == 2
     assert result["findings"] == []
     assert "DANGEROUS_REPLACEMENT" not in result["markdown"]
+
+
+@pytest.mark.parametrize("failure", ["http", "non_final", "empty", "malformed"])
+def test_retryable_model_failure_resumes_same_turn_with_new_budget(failure, monkeypatch):
+    import time
+    from decimal import Decimal
+
+    from ydbdoc_review_ng.models import HttpResponse, YandexCredentials
+    from ydbdoc_review_ng.policy_review.budget import RunBudget
+    from ydbdoc_review_ng.policy_review.model import BudgetedPolicyModel
+    from ydbdoc_review_ng.policy_review.types import ReviewDiff
+
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    replies = {
+        "http": HttpResponse(503, b'{}', billable_cost_rub=Decimal(0)),
+        "non_final": HttpResponse(200, json.dumps({"choices": [{"finish_reason": "length",
+            "message": {"content": "unfinished"}}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 20}}).encode()),
+        "empty": HttpResponse(200, json.dumps({"choices": [{"finish_reason": "stop",
+            "message": {"content": ""}}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 20}}).encode()),
+        "malformed": HttpResponse(200, b'{}', billable_cost_rub=Decimal("0.1")),
+    }
+    wires, events = [], []
+    def transport(request):
+        wires.append(json.loads(request.body))
+        assert events[-1].kind == "reserved"
+        if len(wires) == 1:
+            return tools_reply(("read_resource", {"name": "public-map"}))
+        return replies[failure] if len(wires) == 2 else json_reply("Recovered review")
+    budget = RunBudget(Decimal(100), events.append)
+    model = BudgetedPolicyModel(YandexCredentials("secret", "test"), transport, budget, lambda _: None)
+    diff = ReviewDiff("a" * 40, "b" * 40, "c" * 40, {}, [])
+    result = review_pr(diff, _github(lambda *_: None), model)
+    assert "Recovered review" in result["markdown"]
+    assert len(wires) == 3 and wires[1] == wires[2]
+    assert wires[2]["messages"][-1]["role"] == "tool"
+    assert [e.kind for e in events] == ["reserved", "settled"] * 3
+
+
+@pytest.mark.parametrize("status,expected_calls", [(503, 3), (403, 1)])
+def test_model_retries_are_bounded_and_do_not_retry_permanent_errors(status, expected_calls, monkeypatch):
+    import time
+    from decimal import Decimal
+
+    from ydbdoc_review_ng.models import HttpResponse, YandexCredentials
+    from ydbdoc_review_ng.policy_review.budget import RunBudget
+    from ydbdoc_review_ng.policy_review.model import BudgetedPolicyModel
+    from ydbdoc_review_ng.policy_review.types import ReviewDiff
+
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    calls = []
+    def transport(request):
+        calls.append(request)
+        return HttpResponse(status, b'{}', billable_cost_rub=Decimal(0))
+    model = BudgetedPolicyModel(YandexCredentials("secret", "test"), transport,
+                               RunBudget(Decimal(100), lambda _: None), lambda _: None)
+    with pytest.raises(ReviewError, match="model_error"):
+        review_pr(ReviewDiff("a" * 40, "b" * 40, "c" * 40, {}, []), _github(lambda *_: None), model)
+    assert len(calls) == expected_calls

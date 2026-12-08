@@ -119,6 +119,12 @@ class BudgetedPolicyModel:
             return PolicyModelResult(None, reason)
         if result.success and (result.text is not None or result.tool_calls):
             return PolicyModelResult(result.text, "ok", result.tool_calls, result.reasoning_content)
+        # Only structured metadata is safe for Actions logs, never response/exception text.
+        last = result.attempts[-1]
+        print("pr-review model failure",
+              "reason=" + (result.failure.value if result.failure else "unknown"),
+              "http_status=" + str(last.http_status),
+              "usage=" + repr(last.usage), flush=True)
         retryable = (
             result.failure in {AttemptError.MALFORMED_RESPONSE, AttemptError.NON_FINAL,
                                AttemptError.EMPTY_TEXT}

@@ -21,6 +21,7 @@ from ydbdoc_review_ng.policy_review.runtime import (
     Preparation,
     prepare_review,
     queue_review,
+    review_conclusion,
     run_worker,
     summary,
 )
@@ -125,7 +126,7 @@ def main(argv: list[str] | None = None) -> int:
                 store.finish(pr, owner, report)
                 if github.read_pr(pr).head_sha == head:
                     github.publish(pr, head, summary(report),
-                                   "success" if report["status"] == "clean" else "neutral")
+                                   review_conclusion(report))
             return 0
         if args.mode in {"prepare", "gate"}:
             directory = Path(args.directory)
@@ -171,7 +172,7 @@ def main(argv: list[str] | None = None) -> int:
             report = run_worker(preparation, github, store, env, UrllibTransport())
             write_json(directory / "report.json", report)
             print("Documentation review: " + str(report["status"]))
-            return 0
+            return int(review_conclusion(report) == "failure")
         directory = Path(args.directory)
         raw_plan = read_json(directory / "plan.json")
         if raw_plan["status"] in {"ignored", "superseded", "duplicate"}:
@@ -192,8 +193,8 @@ def main(argv: list[str] | None = None) -> int:
             public_limit = "некорректен или не задан"
         report.setdefault("limit_rub", public_limit)
         github.publish(preparation.trigger.pr, preparation.trigger.head_sha, summary(report),
-                       "success" if report["status"] == "clean" else "neutral")
-        return 0
+                       review_conclusion(report))
+        return int(review_conclusion(report) == "failure")
     except Exception as error:  # noqa: BLE001 - no event/file/secret data in public diagnostics.
         code = error.code if isinstance(error, ReviewError) else "infrastructure_error"
         if args.mode in {"prepare", "gate"} and preparation is not None:

@@ -5,6 +5,7 @@ import gzip
 import hashlib
 import importlib.util
 import json
+from decimal import Decimal
 from functools import partial
 from pathlib import Path
 
@@ -44,7 +45,8 @@ def fixture_changes(fixture):
     return rows, bodies
 
 
-def test_action_runs_full_public_pr_with_ordered_policy_on_exact_wires(tmp_path, monkeypatch):
+@pytest.mark.parametrize("model_failure", [False, True])
+def test_action_runs_full_public_pr_with_ordered_policy_on_exact_wires(tmp_path, monkeypatch, model_failure):
     spec = importlib.util.spec_from_file_location("trusted_review", ROOT / "scripts/run_policy_review.py")
     launcher = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(launcher)
@@ -109,6 +111,9 @@ def test_action_runs_full_public_pr_with_ordered_policy_on_exact_wires(tmp_path,
                     "content": base64.b64encode(raw).decode()}
         pytest.fail("Unexpected GitHub route")
     def transport(request):
+        if model_failure:
+            from ydbdoc_review_ng.models import HttpResponse
+            return HttpResponse(403, b'{"error":"test-secret"}', billable_cost_rub=Decimal(0))
         wire = json.loads(request.body)
         wires.append(len(request.body))
         reservation = store.events["github-run:314:1"][len(wires)]
@@ -138,7 +143,14 @@ def test_action_runs_full_public_pr_with_ordered_policy_on_exact_wires(tmp_path,
     monkeypatch.setattr(commands, "prepare_review", partial(prepare_review, clock=timer.clock, wait=timer.wait))
     for mode in ["gate", "run"]:
         monkeypatch.setenv("YDBDOC_POLICY_MODE", mode)
-        assert launcher.run() == 0
+        assert launcher.run() == (1 if model_failure and mode == "run" else 0)
+    if model_failure:
+        assert writes[0][1]["conclusion"] == "failure"
+        comment = writes[1][1]["body"]
+        assert "Проверка не завершена" in comment
+        assert "заключения о качестве нет" in comment
+        assert "test-secret" not in comment
+        return
     assert reads == [*policy, path] and len(wires) == 2
     report = store.reports["github-run:314:1"]
     assert report["execution"] == "trusted-action-host" and report["runtime_revision"] == "f" * 40

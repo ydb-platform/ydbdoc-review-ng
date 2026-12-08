@@ -148,6 +148,17 @@ def queue_review(trigger: ReviewTrigger, owner: str, github: ReviewGitHub,
     return "admitted" if store.queue(trigger.pr, trigger.head_sha, trigger.request_id, owner) else "duplicate"
 
 
+def review_conclusion(report: Mapping[str, Any]) -> str:
+    status = report.get("status")
+    if status == "clean":
+        return "success"
+    if status in {"findings", "incomplete", "formal_only", "no_reviewable_changes",
+                  "paid_review_disabled", "waiting_for_approval", "operator_not_authorized",
+                  "ignored", "duplicate", "superseded", "cancelled"}:
+        return "neutral"
+    return "failure"
+
+
 def summary(report: Mapping[str, Any]) -> str:
     status = html.escape(str(report.get("status", "infrastructure_error")))
     cost = report.get("cost_rub")
@@ -155,6 +166,9 @@ def summary(report: Mapping[str, Any]) -> str:
     parts = [str(report.get("markdown") or f"Состояние проверки: **{status}**."),
              f"Оценка стоимости по тарифу: **{estimate}**. "
              + "Лимит: " + html.escape(str(report.get("limit_rub", "не задан"))) + " RUB."]
+    if review_conclusion(report) == "failure":
+        parts.insert(0, "**Проверка не завершена, заключения о качестве нет.** "
+                     "Отсутствие замечаний в этом сообщении не означает, что PR прошёл ревью.")
     parts.append("Повторная проверка: поставьте метку `doc_review`.")
     incomplete = [c for c in report.get("coverage", []) if c.get("status") == "not_checked"]
     if incomplete:

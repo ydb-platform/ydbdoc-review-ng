@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from collections.abc import Iterator
 from decimal import Decimal
 from pathlib import Path, PurePosixPath
@@ -274,7 +275,12 @@ def review_pr(diff: ReviewDiff, github: ReviewGitHub, model: BudgetedPolicyModel
             if len(wire.body) > MAX_WIRE or wire.max_tokens < MAX_OUTPUT_TOKENS:
                 raise ReviewError("model_context_limit_exceeded")
             print("pr-review finalizing within run budget", flush=True)
-        turn = model.invoke(request)
+        for attempt in range(3):
+            turn = model.invoke(request)
+            if turn.status != "retryable_model_error" or attempt == 2:
+                break
+            print(f"pr-review retrying model turn {turn_number + 1}, attempt {attempt + 2}/3", flush=True)
+            time.sleep(2 ** (attempt + 1))
         if turn.status != "ok":
             raise ReviewError(turn.status)
         if not turn.tool_calls:
