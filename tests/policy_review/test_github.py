@@ -99,23 +99,64 @@ def test_comment_marker_spoof_by_other_user_is_not_updated() -> None:
     assert writes[-1][0] == "POST" and writes[-1][1] == PREFIX + "/issues/42/comments"
 
 
-def test_own_report_is_updated_and_new_head_prevents_any_publication() -> None:
-    writes = []
+@pytest.mark.parametrize("author", ["publisher", "attacker"])
+def test_repeated_reviews_create_new_comments_and_preserve_history(author: str) -> None:
+    original = {"id": 99, "user": {"login": author},
+                "body": "<!-- ydbdoc-policy-review:v1 -->old"}
+    comments = [dict(original)]
+    checks = []
+
     def api(method, path, payload):
         if path == "/user":
             return {"login": "publisher"}
         if path.endswith("/pulls/42"):
             return row()
         if "/comments?" in path:
-            return [{"id": 99, "user": {"login": "publisher"},
-                     "body": "<!-- ydbdoc-policy-review:v1 -->old"}]
+            return comments
+        if path == PREFIX + "/check-runs":
+            checks.append(payload)
+        elif method == "POST" and path == PREFIX + "/issues/42/comments":
+            comments.append({"id": 100 + len(comments), "user": {"login": "publisher"},
+                             "body": payload["body"]})
+        elif method == "PATCH" and "/issues/comments/" in path:
+            comment_id = int(path.rsplit("/", 1)[1])
+            next(c for c in comments if c["id"] == comment_id).update(payload)
+        else:
+            pytest.fail(f"Unexpected API call: {method} {path}")
+        return {}
+
+    ReviewGitHub(api).publish(42, PR.head_sha, "first report", "neutral")
+    ReviewGitHub(api).publish(42, PR.head_sha, "second report", "success")
+    assert len(comments) == 3
+    assert comments[0] == original
+    assert comments[1]["body"].endswith("first report")
+    assert comments[2]["body"].endswith("second report")
+    assert comments[1]["id"] != comments[2]["id"]
+    assert all(PR.head_sha in c["body"] for c in comments[1:])
+    assert [c["conclusion"] for c in checks] == ["neutral", "success"]
+
+
+@pytest.mark.parametrize("head_changes_after_check", [False, True])
+def test_new_head_prevents_comment_publication(head_changes_after_check: bool) -> None:
+    writes = []
+
+    def api(method, path, payload):
+        if path.endswith("/pulls/42"):
+            current = row()
+            if not head_changes_after_check or writes:
+                current["head"] = {"sha": "c" * 40}
+            return current
+        if path == "/user":
+            return {"login": "publisher"}
+        if "/comments?" in path:
+            return []
         writes.append((method, path, payload))
         return {}
-    ReviewGitHub(api).publish(42, PR.head_sha, "report", "neutral")
-    assert writes[-1][0:2] == ("PATCH", PREFIX + "/issues/comments/99")
+
     with pytest.raises(ReviewError, match="superseded"):
-        ReviewGitHub(api).publish(42, "c" * 40, "old report", "neutral")
-    assert len(writes) == 2
+        ReviewGitHub(api).publish(42, PR.head_sha, "old report", "neutral")
+    assert len(writes) == int(head_changes_after_check)
+    assert all(path == PREFIX + "/check-runs" for _, path, _ in writes)
 
 
 def test_checks_use_separate_app_transport_and_comments_keep_publisher_identity() -> None:

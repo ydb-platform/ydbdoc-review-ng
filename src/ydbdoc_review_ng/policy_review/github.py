@@ -252,27 +252,8 @@ class ReviewGitHub:
             "output": {"title": "Проверка документации YDB", "summary": body[:60000]},
         })
         marker = "<!-- ydbdoc-policy-review:v1 -->"
-        try:
-            identity = self._publish("GET", "/user", None)
-            actor = identity["login"]
-        except (ReviewError, KeyError, TypeError):
-            actor = "github-actions[bot]"
-        matches: list[int] = []
-        for page in range(1, 31):
-            comments = self._read("GET", PREFIX + f"/issues/{pr}/comments?per_page=100&page={page}", None)
-            if type(comments) is not list:
-                raise ReviewError("review_comments_invalid")
-            for row in comments:
-                if row.get("user", {}).get("login") == actor and row.get("body", "").startswith(marker):
-                    matches.append(row["id"])
-            if len(comments) < 100:
-                break
-        else:
-            raise ReviewError("review_comment_inventory_limit")
         if self.read_pr(pr).head_sha != head:
             raise ReviewError("superseded")
         public_body = marker + "\n\nПроверенный SHA: `" + head + "`.\n\n" + body
-        if matches:
-            self._publish("PATCH", PREFIX + f"/issues/comments/{min(matches)}", {"body": public_body})
-        else:
-            self._publish("POST", PREFIX + f"/issues/{pr}/comments", {"body": public_body})
+        # Keep each run visible in the PR timeline and preserve earlier reports.
+        self._publish("POST", PREFIX + f"/issues/{pr}/comments", {"body": public_body})
