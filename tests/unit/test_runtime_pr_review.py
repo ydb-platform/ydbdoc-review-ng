@@ -538,3 +538,23 @@ def test_pr_inputs_exclude_files_outside_the_actual_corresponding_pr_sets() -> N
     assert glossary_files == {}
     assert (CURRENT, RU + "dependency.md") not in reader.reads
     assert (TARGET, EN + "complete.md") not in reader.reads
+
+
+def test_runtime_publishes_and_validates_comment_only_translation():
+    from tests.support.scripted_models import ScriptedModels
+
+    draft = 'Text\n```java\nwriter.run(); // Используйте writer\n```\n'
+    expected = b'Text\n```java\nwriter.run(); // Use writer\n```\n'
+    content, _ = frozen_content({(CURRENT, RU + "a.md"): draft.encode()},
+                                {RU + "a.md": "modified"})
+    content.models = ScriptedModels([
+        json.dumps({"files": {EN + "a.md": draft}}),
+        '{"c0":"Use writer"}',
+        '{"verdict":"GREEN","findings":[]}',
+    ])
+    candidate = WorkflowCandidate(pack({EN + "a.md": draft.encode()}), None)
+    result = content.review(content.plans.preparation.snapshot, candidate)
+    assert unpack(result.final_candidate) == {EN + "a.md": expected}
+    assert result.final.verdict is Verdict.GREEN
+    content.validate_candidate(content.plans.preparation.snapshot,
+                               WorkflowCandidate(result.final_candidate, None))

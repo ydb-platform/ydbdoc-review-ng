@@ -3642,6 +3642,7 @@ class RuntimeContent:
             self.models,
             critic_model=self.critic_model,
             arbiter_model=self.arbiter_model,
+            comment_model=self.model,
             source_files=source_files,
             translated_files=translated_files,
             glossary_files=glossary_files,

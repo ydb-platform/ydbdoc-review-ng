@@ -45,12 +45,13 @@ from ydbdoc_review_ng.translation import (
     build_translation_request,
     verify_document_candidate,
 )
+from ydbdoc_review_ng.translation.code_comments import CommentTranslationError, translate_comments
 from ydbdoc_review_ng.translation.contract import field_request_text
 from ydbdoc_review_ng.translation.gates import check_publication_gates
 from ydbdoc_review_ng.translation.protected_delta import fences
 
 _VERDICT_RANK = {Verdict.GREEN: 0, Verdict.YELLOW: 1, Verdict.RED: 2}
-_UnreviewedReason = Literal["context", "provider", "contract", "missing", "budget"]
+_UnreviewedReason = Literal["context", "provider", "contract", "missing", "budget", "comments"]
 # One pair per call: packing only on the 1M context window produced a single
 # mega-request (full glossary + all MD/TOC + presentation + reasoning=high)
 # that died at the ~270s provider silent wall (runs 37009373894 / 37027975808).
@@ -317,6 +318,10 @@ def _filter_source_only_toc_arbiter_findings(
 
 def _unreviewed_finding(target_path: str, reason: _UnreviewedReason) -> Finding:
     explanations = {
+        "comments": (
+            "Не удалось безопасно перевести комментарии в примерах кода.",
+            "Повторите перевод комментариев. Код оставлен без изменений.",
+        ),
         "context": (
             "Файл не удалось проверить в доступном контексте модели.",
             "Уменьшите файл или продолжите проверку отдельно.",
@@ -368,9 +373,19 @@ def review_pr(
     model_exempt_targets: Collection[str] | None = None,
     delta_scopes: Mapping[str, PairDeltaScope] | None = None,
     protect_translation_delta: bool = False,
+    comment_model: str | None = None,
 ) -> tuple[dict[str, bytes], CriticResult]:
     """Correct/judge the PR in context-fitting whole source/target pair chunks."""
     original_validate = validate_files
+    if comment_model is not None:
+        comment_policy = (
+            "A separate deterministic pass translates Russian code comments to English "
+            "after the prose critic. The critic must leave all fenced code unchanged, "
+            "including comments. The arbiter evaluates the final comment translations; "
+            "comment-only language changes are intentional, not code corruption. "
+            "Executable code and string literals must remain unchanged."
+        )
+        operator_context = comment_policy + ("\n\n" + operator_context if operator_context else "")
 
     def validate_protected_files(files: Mapping[str, bytes]) -> None:
         for path, candidate in files.items():
@@ -582,6 +597,41 @@ def review_pr(
         mark_unreviewed(target_paths, reason)
         if not pairs:
             resource_review_reason = reason
+
+    # Narrow, trusted post-pass: only regex-selected comment payloads can change.
+    # The critic above retains its exact code-byte guard. Validate and publish
+    # these final bytes before asking the independent arbiter to judge them.
+    if comment_model is not None:
+        for _source, target in pairs:
+            if target in unreviewed or not target.endswith(".md") or _glossary_locale(target) != "en":
+                continue
+            draft = corrected.get(target)
+            if draft is None:
+                continue
+            try:
+                final_code = translate_comments(
+                    draft, invoke=executor.invoke, model=comment_model, target_path=target,
+                    before_model_call=before_model_call,
+                )
+            except CommentTranslationError:
+                mark_unreviewed((target,), "comments")
+                continue
+            if final_code != draft:
+                chunk_corrected = {target: final_code}
+                original_validate(chunk_corrected)
+                corrected.update(chunk_corrected)
+                changed_lines = target_delta_lines(draft, final_code)
+                scope = scopes.get(target)
+                if scope is not None:
+                    scopes[target] = replace(
+                        scope, touched_lines=tuple(sorted(set(scope.touched_lines) | set(changed_lines)))
+                    )
+                operator_context = (operator_context or "") + (
+                    f"\nComment post-pass changed {target} lines {changed_lines}. "
+                    "These comment translations are also in scope for the final arbiter."
+                )
+                if on_successful_critic_chunk is not None:
+                    on_successful_critic_chunk(chunk_corrected)
 
     arbiter_targets: dict[str, bytes | None] = {
         path: corrected.get(path, translated_files.get(path)) for path in translated_files
