@@ -1,4 +1,4 @@
-"""Conservative byte-span extraction for YFM container titles."""
+"""Conservative extraction of YFM directives and container titles."""
 
 from __future__ import annotations
 
@@ -10,6 +10,17 @@ __all__ = ()
 
 _BRACE = re.compile(rb"^ {0,3}\{%[ \t]+(note|cut|tab)(?:[ \t]+(.*?))?[ \t]+%\}[ \t]*$")
 _COLON = re.compile(rb"^ {0,3}:::(note|cut|tab)(?:[ \t]+(.*?))?[ \t]*$")
+_INCLUDE = re.compile(
+    rb" {0,3}\{%[ \t]+include[ \t]+"
+    rb"(?:\[[^\]\r\n]*\]\(([^)\r\n]+)\)|([^\s%][^\r\n]*?))"
+    rb"[ \t]+%\}[ \t]*(?:\r?\n)?"
+)
+
+
+def yfm_include_target(source: bytes, /) -> bytes | None:
+    """Return the raw destination of a standalone include directive."""
+    match = _INCLUDE.fullmatch(source)
+    return (match[1] or match[2]) if match is not None else None
 
 
 def _line_body(line: bytes) -> bytes:

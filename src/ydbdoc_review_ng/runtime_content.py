@@ -80,6 +80,7 @@ from ydbdoc_review_ng.models import AttemptError, ModelRequest
 from ydbdoc_review_ng.models.configuration import PRODUCTION_MODEL
 from ydbdoc_review_ng.models.types import FrozenJson, mutable_json
 from ydbdoc_review_ng.parser.markdown import build_markdown_plan
+from ydbdoc_review_ng.parser.yfm import yfm_include_target
 from ydbdoc_review_ng.plan import BlockKind, ProtectedKind, SourcePlan, fields_of
 from ydbdoc_review_ng.ports import SnapshotReader
 from ydbdoc_review_ng.publication import (
@@ -176,12 +177,6 @@ from ydbdoc_review_ng.translation_plan import (
     translation_plan_sha256,
 )
 
-_YFM_MARKDOWN_INCLUDE = re.compile(
-    rb" {0,3}\{%[ \t]+include[ \t]+"
-    rb"(?:\[[^\]\r\n]*\]\(([^)\r\n]+)\)|([^\s%][^\r\n]*?))"
-    rb"[ \t]+%\}[ \t]*(?:\r?\n)?"
-)
-
 
 def _yfm_include_directives(
     source: bytes,
@@ -197,10 +192,10 @@ def _yfm_include_directives(
         if block.kind is not BlockKind.T008_YFM:
             continue
         block_content = source[block.span.start : block.span.end]
-        match = _YFM_MARKDOWN_INCLUDE.fullmatch(block_content)
-        if match is not None:
+        target = yfm_include_target(block_content)
+        if target is not None:
             directives.append(
-                (block.span.start, block.span.end, match[1] or match[2])
+                (block.span.start, block.span.end, target)
             )
             continue
         lines = block_content.splitlines(keepends=True)
@@ -1391,6 +1386,7 @@ class RuntimeContent:
                 self.model,
                 self.models.invoke,
                 operator_context,
+                include_reader=self.source.github,
                 **({"request_budget": self.models.prepare_request} if hasattr(self.models, "prepare_request") else {}),
             )
             changed = {item.key: (item.key, item.action, item.reason) for item in updates}
@@ -1725,6 +1721,7 @@ class RuntimeContent:
                     self.source.classifier_files(self.roots), tuple(semantic_pairs),
                     self.source.source_base_snapshot, self.source.source_change_snapshot,
                     self.model, self.models.invoke, operator_context,
+                    include_reader=self.source.github,
                     **({"request_budget": self.models.prepare_request} if hasattr(self.models, "prepare_request") else {}),
                 ) if semantic_pairs else ())
                 classified_pairs = tuple(sorted(classified_pairs, key=lambda item: item.key))

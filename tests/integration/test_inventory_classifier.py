@@ -200,6 +200,64 @@ def test_existing_translation_pr_skips_without_direction_call():
     assert not services.pr_exists and services.branch_head is None
 
 
+@pytest.mark.parametrize("synchronized", [True, False])
+def test_bilingual_include_deltas_use_the_paths_from_matching_pages(synchronized):
+    """#59405: page wrappers pair differently named includes, including S3."""
+    roots = {locale: f"ydb/docs/{locale}/core/reference/ydb-cli/export-import"
+             for locale in ("ru", "en")}
+    names = {
+        "tools-dump": ("tools-dump", "tools_dump"),
+        "tools-restore": ("tools-restore", "tools_restore"),
+        "import-s3": ("import-s3", "s3_import"),
+    }
+    rows = [
+        {"filename": f"{roots[locale]}/_includes/{name}.md", "status": "modified"}
+        for pair in names.values()
+        for locale, name in zip(roots, pair, strict=True)
+    ]
+    direction = None if synchronized else "ru_to_en"
+    replies = [answer(rows, required=not synchronized, direction=direction)] * len(rows)
+    services = ClassifierServices(rows, replies)
+    for wrapper, names_by_locale in names.items():
+        for locale, include in zip(roots, names_by_locale, strict=True):
+            page = f"{roots[locale]}/{wrapper}.md"
+            file = f"{roots[locale]}/_includes/{include}.md"
+            services.before[page] = services.after[page] = (
+                f"{{% include [content](_includes/{include}.md) %}}\n".encode()
+            )
+            header = "# Ограничения" if locale == "ru" else "# Limitations"
+            removed = "Только строковые таблицы." if locale == "ru" else "Row tables only."
+            services.after[file] = f"{header}\n\n`--path`\n".encode()
+            services.before[file] = services.after[file] + f"\n{removed}\n".encode()
+            if locale == "en" and not synchronized:
+                # EN changes a different claim and still has the RU restriction.
+                services.after[file] = services.before[file] + b"\nPaths are relative.\n"
+    # S3 also has an unused include at the mechanically mirrored name.
+    orphan = f"{roots['en']}/_includes/import-s3.md"
+    services.before[orphan] = services.after[orphan] = b"# Unused file\n"
+
+    rt = runtime(services)
+    request = TranslateWorkflowInput(42, GitSha(services.source), Decimal(10))
+    if synchronized:
+        rt.doc_translate(request)
+        assert "перевод не требуется" in services.source_comments[0]["body"].lower()
+    else:
+        with pytest.raises(WorkflowError, match="failed during prepare"):
+            rt.doc_translate(request)
+        assert any("conflict" in comment["body"] for comment in services.source_comments)
+    assert len(services.requests) == 3
+    pairs = [
+        json.loads(request_prompt(json.loads(call.body)).split("\nPair evidence: ", 1)[1])
+        for call in services.requests
+    ]
+    assert {(p["ru"]["path"], p["en"]["path"]) for p in pairs} == {
+        (f"{roots['ru']}/_includes/{ru}.md", f"{roots['en']}/_includes/{en}.md")
+        for ru, en in names.values()
+    }
+    assert all(p["ru"]["changed"] and p["en"]["changed"] for p in pairs)
+    assert not services.pr_exists and services.branch_head is None
+
+
 def test_classifier_reads_complete_pinned_before_after_and_binary_metadata():
     rows = [
         {"filename": PAGE, "status": "modified"},

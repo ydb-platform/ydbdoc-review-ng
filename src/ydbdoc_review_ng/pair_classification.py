@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import posixpath
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -10,11 +11,18 @@ from difflib import SequenceMatcher
 from typing import cast
 
 from ydbdoc_review_ng.direction import InventoryFile
-from ydbdoc_review_ng.domain import ModelRole, SnapshotRef
-from ydbdoc_review_ng.locales import LocalePairInventory
+from ydbdoc_review_ng.domain import Locale, ModelRole, RepoPath, SnapshotRef
+from ydbdoc_review_ng.locales import (
+    ChangedFileKind,
+    LocalePairInventory,
+    PairKey,
+    SnapshotLocaleFile,
+)
 from ydbdoc_review_ng.models.clients import normalize_model_uri, openai_payload
 from ydbdoc_review_ng.models.context import ContextBudget, serialize_json
 from ydbdoc_review_ng.models.types import FrozenJson, ModelCallResult, ModelRequest
+from ydbdoc_review_ng.parser.yfm import yfm_include_target
+from ydbdoc_review_ng.ports import SnapshotReader
 from ydbdoc_review_ng.trace import write_trace
 
 # Effective context reported by the deployed endpoint in audited HTTP 400s.
@@ -87,6 +95,89 @@ class PairDecision:
     key: str
     action: str
     reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class _IncludePair:
+    """Classifier evidence only. Publication still requires canonical locale paths."""
+
+    ru: SnapshotLocaleFile
+    en: SnapshotLocaleFile
+    page: str
+
+    @property
+    def key(self) -> PairKey:
+        return self.ru.key
+
+
+def _include_pairs(
+    pairs: tuple[LocalePairInventory, ...],
+    reader: SnapshotReader,
+    before: SnapshotRef,
+    after: SnapshotRef,
+) -> tuple[dict[PairKey, _IncludePair], set[PairKey]]:
+    """Find modified inputs linked by the same, unchanged RU/EN page wrappers."""
+    changed: dict[str, SnapshotLocaleFile] = {}
+    directories: dict[str, set[Locale]] = {}
+    for pair in pairs:
+        if len(pair.changes) != 1 or pair.changes[0].kind is not ChangedFileKind.MODIFIED:
+            continue
+        change = pair.changes[0]
+        side = pair.ru if change.locale is Locale.RU else pair.en
+        parent = posixpath.dirname(pair.key.relative_path.value)
+        if not side.exists or posixpath.basename(parent) != "_includes":
+            continue
+        changed[side.path.value] = side
+        directory = posixpath.dirname(parent)
+        directories.setdefault(directory, set()).add(change.locale)
+    if not changed:
+        return {}, set()
+
+    roots = pairs[0].roots
+    candidates: dict[tuple[PairKey, PairKey], _IncludePair] = {}
+    # Names only locate possible wrappers. The directives establish the pairing.
+    wrapper_paths: set[str] = set()
+    for side in changed.values():
+        parent, name = posixpath.split(side.key.relative_path.value)
+        directory = posixpath.dirname(parent)
+        if directories[directory] == {Locale.RU, Locale.EN}:
+            wrapper_paths.add(posixpath.join(directory, name))
+            wrapper_paths.add(posixpath.join(directory, name.replace("_", "-")))
+    for page in sorted(wrapper_paths):
+        sides = []
+        for root in (roots.ru, roots.en):
+            path = RepoPath(posixpath.join(root.value, page))
+            content = reader.read_bytes(after, path)
+            raw = yfm_include_target(content.strip(b"\r\n")) if content else None
+            if raw is None:
+                break
+            try:
+                href = raw.decode()
+            except UnicodeDecodeError:
+                break
+            if href.startswith("/") or ":" in href:
+                break
+            target = posixpath.normpath(posixpath.join(posixpath.dirname(path.value), href))
+            include = changed.get(target)
+            if include is None or not target.startswith(root.value + "/"):
+                break
+            if reader.read_bytes(before, path) != content:
+                break
+            sides.append(include)
+        if len(sides) == 2:
+            ru, en = sides
+            if ru.key != en.key:
+                candidates.setdefault((ru.key, en.key), _IncludePair(ru, en, page))
+
+    matches: dict[PairKey, list[_IncludePair]] = {}
+    for keys, candidate in candidates.items():
+        for key in keys:
+            matches.setdefault(key, []).append(candidate)
+    conflicts = {key for key, options in matches.items() if len(options) > 1}
+    ambiguous = {key for keys in candidates if conflicts.intersection(keys) for key in keys}
+    return {
+        key: options[0] for key, options in matches.items() if key not in ambiguous
+    }, ambiguous
 
 
 @dataclass(frozen=True)
@@ -258,7 +349,7 @@ def _delta(old: str, new: str) -> list[dict[str, object]]:
 
 def _pair_request(
     files: tuple[InventoryFile, ...],
-    pair: LocalePairInventory,
+    pair: LocalePairInventory | _IncludePair,
     before: SnapshotRef,
     after: SnapshotRef,
     model: str,
@@ -445,7 +536,7 @@ class CounterpartSectionMissing(ValueError):
 
 def pair_request(
     files: tuple[InventoryFile, ...],
-    pair: LocalePairInventory,
+    pair: LocalePairInventory | _IncludePair,
     before: SnapshotRef,
     after: SnapshotRef,
     model: str,
@@ -501,9 +592,28 @@ def classify_pairs(
     operator_context: str | None = None,
     *,
     request_budget: Callable[[ModelRequest], ContextBudget] = _default_request_budget,
+    include_reader: SnapshotReader | None = None,
 ) -> tuple[PairDecision, ...]:
-    decisions = []
-    for index, pair in enumerate(pairs, 1):
+    aliases, ambiguous = (
+        _include_pairs(pairs, include_reader, before, after)
+        if include_reader is not None
+        else ({}, set())
+    )
+    decisions: list[PairDecision] = []
+    seen: set[PairKey] = set()
+    for index, canonical in enumerate(pairs, 1):
+        if canonical.key in ambiguous:
+            decisions.append(PairDecision(
+                canonical.key.relative_path.value, "conflict",
+                "Page wrappers point to multiple possible include pairs",
+            ))
+            continue
+        alias = aliases.get(canonical.key)
+        if alias is not None:
+            if alias.key in seen:
+                continue
+            seen.add(alias.key)
+        pair: LocalePairInventory | _IncludePair = alias if alias is not None else canonical
         key = pair.key.relative_path.value
         units: list[tuple[str, int]] = []
         for locale, side in (("ru", pair.ru), ("en", pair.en)):
@@ -610,7 +720,7 @@ def classify_pairs(
         reason = "; ".join(dict.fromkeys(p.reason for p in parts))
         # The configured tie-breaker applies to semantic uncertainty, not failed
         # model calls or invalid evidence. Delta translation needs a RU change.
-        if (action in {"conflict", "need_context"} and not any(technical_failures)
+        if (alias is None and action in {"conflict", "need_context"} and not any(technical_failures)
                 and pair.ru.exists and any(locale == "ru" for locale, _ in units)):
             action = "ru_to_en"
             reason = "RU to EN fallback for uncertain direction. " + reason
@@ -632,6 +742,15 @@ def classify_pairs(
                     action = "ru_to_en" if locale == "ru" else "en_to_ru"
                     reason = "Changed code must be synchronized from source. " + reason
                     break
+        if alias is not None:
+            if action != "no_translation":
+                action = "conflict"
+                reason = (
+                    "The paired includes need review before translating across different paths. "
+                    + reason
+                )
+            reason = f"{alias.page} links the two locale includes. {reason}"
+            decisions.append(PairDecision(alias.en.key.relative_path.value, action, reason))
         decision = PairDecision(key, action, reason)
         write_trace(
             "direction",
@@ -642,4 +761,4 @@ def classify_pairs(
             action=decision.action,
         )
         decisions.append(decision)
-    return tuple(decisions)
+    return tuple(sorted(decisions, key=lambda decision: decision.key)) if aliases else tuple(decisions)
