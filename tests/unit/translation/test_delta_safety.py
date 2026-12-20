@@ -174,13 +174,13 @@ def test_inserted_yql_example_with_translated_comments(changed_literal):
     before = b"# Syntax\n"
     block = (
         "```yql\n"
-        'PRAGMA pq.Consumer = "consumer--test";\n'
+        'SELECT "literal -- test";\n'
         "SELECT Id FROM input_topic; -- или внешний топик\n"
         "```\n"
     ).encode()
     existing_block = block.replace("или внешний топик".encode(), b"or an external topic")
     if changed_literal:
-        existing_block = existing_block.replace(b"consumer--test", b"consumer--different")
+        existing_block = existing_block.replace(b"literal -- test", b"literal -- different")
     target = b"# Syntax\n\n### Reading with a Consumer {#example-consumer}\n\n" + existing_block
     after = before + "\n### Чтение с указанием читателя {#example-consumer}\n\n".encode() + block
 
