@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 from typing import Final
@@ -257,11 +258,13 @@ class CriticWorkspace:
         writable_path: str,
         writable_bytes: bytes,
         read_only: dict[str, bytes],
+        validate_patch: Callable[[bytes], None] | None = None,
     ) -> None:
         self._writable_path = _normalize_path(writable_path)
         if type(writable_bytes) is not bytes:
             raise TypeError("writable_bytes must be bytes")
         self._writable = writable_bytes
+        self._validate_patch = validate_patch
         normalized_ro: dict[str, bytes] = {}
         for path, content in read_only.items():
             key = _normalize_path(path)
@@ -329,5 +332,7 @@ class CriticWorkspace:
         if key != self._writable_path:
             raise ToolError(ToolErrorReason.READ_ONLY, key)
         new_bytes, touched = apply_unified_hunks(self._writable, patch)
+        if self._validate_patch is not None:
+            self._validate_patch(new_bytes)
         self._writable = new_bytes
         return touched

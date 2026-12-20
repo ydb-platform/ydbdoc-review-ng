@@ -13,6 +13,10 @@ from ydbdoc_review_ng.translation.surgical import SurgicalMode, plan_surgical_up
 _TOUCH_PAD = 1
 
 
+class PatchOutsideDelta(ToolError):
+    """A patch that must be narrowed to the approved part of the draft."""
+
+
 @dataclass(frozen=True, slots=True)
 class PairDeltaScope:
     change_class: str
@@ -244,9 +248,9 @@ def delta_touched_guard(original: bytes, touched: Sequence[int], *, pad: int = 0
             nearby = {i1, i1 + 1} if tag == "insert" else set(range(i1 + 1, i2 + 1))
             permitted = bool(nearby.intersection(allowed)) if tag == "insert" else nearby <= allowed
             if not permitted:
-                raise ToolError(
+                raise PatchOutsideDelta(
                     ToolErrorReason.INVALID_PATCH,
-                    f"patch outside PR delta (source lines {i1 + 1}-{i2})",
+                    f"patch outside PR delta (draft lines {i1 + 1}-{max(i1 + 1, i2)})",
                 )
 
     return after_patch

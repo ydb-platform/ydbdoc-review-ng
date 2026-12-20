@@ -10,6 +10,7 @@ from tests.support.scripted_models import ScriptedModels
 from tests.support.tool_critic_scripts import finish_only, tool_result
 from ydbdoc_review_ng.domain import ModelRole
 from ydbdoc_review_ng.models import AttemptError, ModelCallResult, ModelRequest
+from ydbdoc_review_ng.quality.delta_scope import PairDeltaScope
 from ydbdoc_review_ng.quality.repair import review_pr
 from ydbdoc_review_ng.quality.types import Verdict
 from ydbdoc_review_ng.runtime import RecordedModels
@@ -179,6 +180,50 @@ def test_critic_retry_explains_rejected_turn_and_reaches_arbiter(capsys) -> None
     assert retry is not None
     assert "finish tool call must be alone" in retry[0]["content"]
     assert '"code":"finish_not_alone"' in capsys.readouterr().err
+
+
+def test_out_of_delta_patch_is_rolled_back_and_critic_continues_to_arbiter(capsys) -> None:
+    source = "docs/ru/a.md"
+    target = "docs/en/a.md"
+    draft = b"# Existing heading\nDraft translation\n"
+    models = _Scripted(
+        [
+            tool_result((
+                "apply_patch",
+                {"path": target, "patch": "@@ -1 +1 @@\n-# Existing heading\n+# New heading\n"},
+            )),
+            tool_result(("read", {"path": target, "start_line": 1, "end_line": 1})),
+            tool_result((
+                "apply_patch",
+                {"path": target, "patch": "@@ -2 +2 @@\n-Draft translation\n+Correct translation\n"},
+            )),
+            tool_result(("read", {"path": target, "start_line": 2, "end_line": 2})),
+            finish_only(),
+            json.dumps({"verdict": "GREEN", "findings": []}),
+        ]
+    )
+
+    corrected, final = review_pr(
+        models,
+        critic_model="critic",
+        arbiter_model="arbiter",
+        source_files={source: draft},
+        translated_files={target: draft},
+        glossary_files={},
+        validate_files=lambda files: None,
+        delta_scopes={target: PairDeltaScope("prose", source, target, (), (2,), True)},
+    )
+
+    assert corrected == {target: b"# Existing heading\nCorrect translation\n"}
+    assert final.verdict is Verdict.GREEN
+    assert [call.role for call in models.calls] == [ModelRole.CRITIC] * 5 + [ModelRole.ARBITER]
+    after_rejection = models.calls[1].messages
+    assert after_rejection is not None
+    assert "patch outside PR delta" in after_rejection[-1]["content"]
+    after_read = models.calls[2].messages
+    assert after_read is not None
+    assert after_read[-1]["content"] == "1|# Existing heading\n"
+    assert '"code":"patch_outside_delta"' in capsys.readouterr().err
 
 
 def test_arbiter_non_final_produces_unreviewed_red_report() -> None:

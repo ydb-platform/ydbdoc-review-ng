@@ -9,6 +9,7 @@ from typing import Any
 from ydbdoc_review_ng.domain import ModelRole
 from ydbdoc_review_ng.models import ModelCallResult, ModelRequest, ModelToolCall
 from ydbdoc_review_ng.models.types import AttemptError
+from ydbdoc_review_ng.quality.delta_scope import PatchOutsideDelta
 from ydbdoc_review_ng.quality.tool_loop import (
     CRITIC_TOOLS,
     CriticToolLoop,
@@ -67,6 +68,7 @@ def _workspace_for_chunk(
     glossary_files: Mapping[str, bytes],
     presentation_reference: bytes | None,
     toc_snapshots: Mapping[str, Mapping[str, str | None]] | None,
+    validate_patch: Callable[[bytes], None] | None,
 ) -> CriticWorkspace:
     read_only: dict[str, bytes] = {source_path: source_bytes}
     for path, content in glossary_files.items():
@@ -85,6 +87,7 @@ def _workspace_for_chunk(
         writable_path=target_path,
         writable_bytes=b"" if draft_bytes is None else draft_bytes,
         read_only=read_only,
+        validate_patch=validate_patch,
     )
 
 
@@ -154,6 +157,21 @@ def run_tool_critic_chunk(
 
     max_turns = _max_tool_turns(environment)
 
+    def validate_patch(candidate: bytes) -> None:
+        if after_patch is None:
+            return
+        try:
+            after_patch(candidate)
+        except PatchOutsideDelta:
+            write_trace(
+                "critic", "apply_patch", "fail", code="patch_outside_delta", stage="tool_turn"
+            )
+            raise
+        except ToolError as error:
+            raise ProtocolError(
+                LoopFailureReason.TOOL_ERROR, error.detail or error.reason.value
+            ) from error
+
     def workspace_factory() -> CriticWorkspace:
         return _workspace_for_chunk(
             source_path=source_path,
@@ -163,6 +181,7 @@ def run_tool_critic_chunk(
             glossary_files=glossary_files,
             presentation_reference=presentation_reference,
             toc_snapshots=toc_snapshots,
+            validate_patch=validate_patch if after_patch is not None else None,
         )
 
     initial = initial_critic_messages(
@@ -189,26 +208,12 @@ def run_tool_critic_chunk(
 
         return _Turn(_to_tool_calls(result))
 
-    # Wrap CriticToolLoop to inject after_patch validation on apply_patch.
-    class _ValidatingLoop(CriticToolLoop):
-        def _dispatch(self, call: ToolCall, read_windows: list[Any]) -> Any:
-            result = super()._dispatch(call, read_windows)
-            if call.name == "apply_patch" and after_patch is not None:
-                try:
-                    after_patch(self.workspace.writable_bytes())
-                except ToolError as error:
-                    raise ProtocolError(
-                        LoopFailureReason.TOOL_ERROR,
-                        error.detail or error.reason.value,
-                    ) from error
-            return result
-
     last_failure = LoopFailureReason.NO_FINISH
     last_detail = ""
     retry_hint = ""
     for _attempt in range(2):
         workspace = workspace_factory()
-        loop = _ValidatingLoop(workspace, max_tool_turns=max_turns)
+        loop = CriticToolLoop(workspace, max_tool_turns=max_turns)
         messages: list[dict[str, object]] = list(initial)
         if _attempt and last_detail == AttemptError.NON_FINAL.value:
             messages.insert(
