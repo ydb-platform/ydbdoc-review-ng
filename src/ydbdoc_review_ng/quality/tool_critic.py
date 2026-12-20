@@ -18,11 +18,32 @@ from ydbdoc_review_ng.quality.tool_loop import (
     ToolLoopResult,
 )
 from ydbdoc_review_ng.quality.workspace import CriticWorkspace, ToolError, ToolErrorReason
+from ydbdoc_review_ng.trace import write_trace
 
 # Live BlobDepot (#54924): default 12 exhausted before finish on ~200-line pages
 # while DeepSeek kept returning tool_calls (HTTP 200). Raise the floor so a
 # surgical session can complete; operators may still override via env.
 _DEFAULT_MAX_TOOL_TURNS = 32
+_PROTOCOL_RETRY_HINTS = {
+    "apply_patch must be alone in a turn": (
+        "patch_not_alone", "Call apply_patch alone, then read the touched lines.",
+    ),
+    "finish must be alone": (
+        "finish_not_alone", "The finish tool call must be alone in its turn.",
+    ),
+    "only read allowed while pending_reread": (
+        "pending_reread", "Read the touched draft lines before any other tool call.",
+    ),
+    "missing tool_calls": (
+        "missing_tool_calls", "Respond only with tool calls. Use finish to end the review.",
+    ),
+    "bad json args": (
+        "bad_tool_arguments", "Provide a valid JSON object that matches the tool schema.",
+    ),
+    "args not object": (
+        "bad_tool_arguments", "Provide a JSON object as the tool arguments.",
+    ),
+}
 
 
 def _max_tool_turns(environment: Mapping[str, str] | None) -> int:
@@ -184,6 +205,7 @@ def run_tool_critic_chunk(
 
     last_failure = LoopFailureReason.NO_FINISH
     last_detail = ""
+    retry_hint = ""
     for _attempt in range(2):
         workspace = workspace_factory()
         loop = _ValidatingLoop(workspace, max_tool_turns=max_turns)
@@ -203,8 +225,19 @@ def run_tool_critic_chunk(
                     ),
                 },
             )
+        elif retry_hint:
+            messages[0] = {
+                "role": "developer",
+                "content": (
+                    f"{developer_prompt}\n\n"
+                    "A tool call in the previous session was rejected. "
+                    "The workspace has restarted from the original draft. " + retry_hint
+                ),
+            }
+        stage = "model_response"
         try:
             while not loop.finished:
+                stage = "model_response"
                 turn = complete(messages, CRITIC_TOOLS)
                 tool_calls = list(turn.tool_calls)
                 messages.append(
@@ -224,6 +257,7 @@ def run_tool_critic_chunk(
                         ],
                     }
                 )
+                stage = "tool_turn"
                 results = loop.handle_turn(tool_calls)
                 for item in results:
                     messages.append(
@@ -233,18 +267,29 @@ def run_tool_critic_chunk(
                             "content": item.content,
                         }
                     )
+            stage = "file_validation"
             reviewed = {target_path: workspace.writable_bytes()}
             validate_files(reviewed)
             return ToolLoopResult(ok=True, reviewed_bytes=workspace.writable_bytes())
         except ProtocolError as error:
             last_failure = error.reason
             last_detail = error.detail
+            code, retry_hint = _PROTOCOL_RETRY_HINTS.get(error.detail, (error.reason.value, ""))
+            write_trace(
+                "critic", "tool_session", "fail",
+                attempt=_attempt + 1, code=code, stage=stage,
+            )
             continue
         except (ToolError, ValueError, TypeError, UnicodeError) as error:
             # Do not catch RuntimeError: PersistenceError and other infra failures
             # must abort the job, not convert into an unreviewed RED retry.
             last_failure = LoopFailureReason.TOOL_ERROR
             last_detail = str(error)
+            code = error.reason.value if isinstance(error, ToolError) else last_failure.value
+            write_trace(
+                "critic", "tool_session", "fail",
+                attempt=_attempt + 1, code=code, stage=stage, error_type=type(error).__name__,
+            )
             continue
     return ToolLoopResult(
         ok=False,

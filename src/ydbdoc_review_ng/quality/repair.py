@@ -51,7 +51,9 @@ from ydbdoc_review_ng.translation.gates import check_publication_gates
 from ydbdoc_review_ng.translation.protected_delta import fences
 
 _VERDICT_RANK = {Verdict.GREEN: 0, Verdict.YELLOW: 1, Verdict.RED: 2}
-_UnreviewedReason = Literal["context", "provider", "contract", "missing", "budget", "comments"]
+_UnreviewedReason = Literal[
+    "context", "provider", "critic_contract", "arbiter_contract", "missing", "budget", "comments"
+]
 # One pair per call: packing only on the 1M context window produced a single
 # mega-request (full glossary + all MD/TOC + presentation + reasoning=high)
 # that died at the ~270s provider silent wall (runs 37009373894 / 37027975808).
@@ -334,7 +336,11 @@ def _unreviewed_finding(target_path: str, reason: _UnreviewedReason) -> Finding:
             "Критик исчерпал лимит tool-ходов, не завершив проверку файла.",
             "Повторите проверку или увеличьте YDBDOC_CRITIC_MAX_TOOL_TURNS.",
         ),
-        "contract": (
+        "critic_contract": (
+            "Проверка файла остановилась на этапе критика.",
+            "Повторите проверку файла.",
+        ),
+        "arbiter_contract": (
             "Ответ арбитра не соответствует формату проверки.",
             "Повторите проверку файла.",
         ),
@@ -501,7 +507,7 @@ def review_pr(
                             response.failure is not None
                             and response.failure is not AttemptError.EMPTY_TEXT
                         )
-                        else "contract"
+                        else "critic_contract"
                     )
                     resource_review_reason = reason
             continue
@@ -585,7 +591,7 @@ def review_pr(
                 on_successful_critic_chunk({target_path: draft})
             continue
 
-        reason: _UnreviewedReason = "contract"
+        reason: _UnreviewedReason = "critic_contract"
         if result.failure_reason in {
             LoopFailureReason.NO_FINISH,
             LoopFailureReason.TURN_BUDGET,
@@ -702,9 +708,9 @@ def review_pr(
             )
             results.append(CriticResult(verdict, findings))
         except Exception:
-            mark_unreviewed(tuple(target for _source, target in chunk_pairs), "contract")
+            mark_unreviewed(tuple(target for _source, target in chunk_pairs), "arbiter_contract")
             if not chunk_pairs:
-                resource_review_reason = "contract"
+                resource_review_reason = "arbiter_contract"
 
     findings = [finding for result in results for finding in result.findings]
     finding_paths = {finding.target_path for finding in findings}

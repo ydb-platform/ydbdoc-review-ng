@@ -7,6 +7,7 @@ from typing import cast
 from unittest.mock import MagicMock
 
 from tests.support.scripted_models import ScriptedModels
+from tests.support.tool_critic_scripts import finish_only, tool_result
 from ydbdoc_review_ng.domain import ModelRole
 from ydbdoc_review_ng.models import AttemptError, ModelCallResult, ModelRequest
 from ydbdoc_review_ng.quality.repair import review_pr
@@ -121,6 +122,63 @@ def test_critic_non_final_marks_chunk_unreviewed_red() -> None:
     assert final.verdict is Verdict.RED
     assert final.findings
     assert final.findings[0].target_path == "docs/en/a.md"
+
+
+def test_critic_protocol_failure_names_critic() -> None:
+    source = {"docs/ru/a.md": b"# A\n"}
+    translated = {"docs/en/a.md": b"# Draft\n"}
+    models = _Scripted(["No tool calls.", "Still no tool calls."])
+
+    corrected, final = review_pr(
+        models,
+        critic_model="critic",
+        arbiter_model="arbiter",
+        source_files=source,
+        translated_files=translated,
+        glossary_files={},
+        validate_files=lambda files: None,
+    )
+
+    assert corrected == translated
+    assert [call.role for call in models.calls] == [ModelRole.CRITIC, ModelRole.CRITIC]
+    assert final.verdict is Verdict.RED
+    assert len(final.findings) == 1
+    assert final.findings[0].reason == "Проверка файла остановилась на этапе критика."
+
+
+def test_critic_retry_explains_rejected_turn_and_reaches_arbiter(capsys) -> None:
+    target = "docs/en/a.md"
+    translated = {target: b"# Draft\n"}
+    models = _Scripted(
+        [
+            tool_result(
+                ("read", {"path": target, "start_line": 1, "end_line": 1}),
+                ("finish", {}),
+            ),
+            finish_only(),
+            json.dumps({"verdict": "GREEN", "findings": []}),
+        ]
+    )
+
+    corrected, final = review_pr(
+        models,
+        critic_model="critic",
+        arbiter_model="arbiter",
+        source_files={"docs/ru/a.md": b"# A\n"},
+        translated_files=translated,
+        glossary_files={},
+        validate_files=lambda files: None,
+    )
+
+    assert corrected == translated
+    assert final.verdict is Verdict.GREEN
+    assert [call.role for call in models.calls] == [
+        ModelRole.CRITIC, ModelRole.CRITIC, ModelRole.ARBITER,
+    ]
+    retry = models.calls[1].messages
+    assert retry is not None
+    assert "finish tool call must be alone" in retry[0]["content"]
+    assert '"code":"finish_not_alone"' in capsys.readouterr().err
 
 
 def test_arbiter_non_final_produces_unreviewed_red_report() -> None:
