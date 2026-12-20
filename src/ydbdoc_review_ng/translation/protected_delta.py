@@ -14,6 +14,17 @@ _TOKEN = re.compile(rb"\[\[YDBDOC_OPAQUE_[0-9a-f]{24}\]\]")
 _ANCHOR = re.compile(
     rb"<a\b[^>]*\b(?:id|name)\s*=\s*[\"\'][^\"\']+[\"\'][^>]*>\s*</a>", re.IGNORECASE
 )
+_SQL_FENCE = re.compile(rb"[ \t]*(?:`{3,}|~{3,})(?:sql|yql)[ \t]*\r?\n", re.IGNORECASE)
+_SQL_TOKENS = re.compile(
+    rb"'(?:''|\\[\s\S]|[^'\\])*(?:'|\Z)"
+    rb'|"(?:""|\\[\s\S]|[^"\\])*(?:"|\Z)'
+    rb"|`(?:``|\\[\s\S]|[^`\\])*(?:`|\Z)"
+    rb"|@@[\s\S]*?(?:@@|\Z)"
+    rb"|(?P<dollar>\$(?:[a-zA-Z_\x80-\xff][\w\x80-\xff]*)?\$)"
+    rb"[\s\S]*?(?:(?P=dollar)|\Z)"
+    rb"|/\*[\s\S]*?(?:\*/|\Z)"
+    rb"|(?P<comment>[ \t]*--(?=[ \t])[^\r\n]*)"
+)
 
 
 @dataclass(frozen=True)
@@ -62,6 +73,17 @@ def _code_identity(block: bytes) -> bytes:
     )
 
 
+def _inserted_code_identity(block: bytes) -> bytes:
+    """Match SQL examples whose existing translation only localizes line comments."""
+    header = _SQL_FENCE.match(block)
+    if header is None:
+        return block
+    return block[: header.end()] + _SQL_TOKENS.sub(
+        lambda match: b"" if match.group("comment") is not None else match[0],
+        block[header.end() :],
+    )
+
+
 def synchronize_code(before: bytes, after: bytes, target: bytes) -> tuple[bytes, tuple[bytes, ...]]:
     """Apply unambiguous changed fences; return new blocks requiring placement."""
     old_blocks = [f.data for f in fences(before)]
@@ -82,6 +104,7 @@ def synchronize_code(before: bytes, after: bytes, target: bytes) -> tuple[bytes,
                 target = target[: f.start] + new + target[f.end :]
             return target, ()
         raise ValueError("ambiguous_repeated_changed_code")
+    new_identities = Counter(map(_inserted_code_identity, new_blocks))
     missing = []
     for old, new in changed_code(before, after):
         blocks = fences(target)
@@ -94,6 +117,12 @@ def synchronize_code(before: bytes, after: bytes, target: bytes) -> tuple[bytes,
         elif new and not any(f.data == new for f in blocks):
             if candidates:
                 raise ValueError("ambiguous_changed_code")
+            if not old:
+                identity = _inserted_code_identity(new)
+                if new_identities[identity] == 1 and sum(
+                    _inserted_code_identity(f.data) == identity for f in blocks
+                ) == 1:
+                    continue
             missing.append(new)
         elif old and not new and candidates:
             raise ValueError("ambiguous_deleted_code")

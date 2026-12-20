@@ -167,6 +167,32 @@ def test_repeated_code_already_synchronized_is_not_deleted():
     assert missing == ()
 
 
+@pytest.mark.parametrize("changed_literal", [False, True])
+def test_inserted_yql_example_with_translated_comments(changed_literal):
+    from ydbdoc_review_ng.translation.protected_delta import ProtectedDelta
+
+    before = b"# Syntax\n"
+    block = (
+        "```yql\n"
+        'PRAGMA pq.Consumer = "consumer--test";\n'
+        "SELECT Id FROM input_topic; -- или внешний топик\n"
+        "```\n"
+    ).encode()
+    existing_block = block.replace("или внешний топик".encode(), b"or an external topic")
+    if changed_literal:
+        existing_block = existing_block.replace(b"consumer--test", b"consumer--different")
+    target = b"# Syntax\n\n### Reading with a Consumer {#example-consumer}\n\n" + existing_block
+    after = before + "\n### Чтение с указанием читателя {#example-consumer}\n\n".encode() + block
+
+    protected = ProtectedDelta(before, after, target)
+
+    if changed_literal:
+        assert protected.missing == (block,)
+    else:
+        assert protected.missing == ()
+        assert protected.restore(protected.masked_target) == target
+
+
 def test_changed_absent_historical_signature_need_not_be_added():
     old = b"# Dict\n```yql\nDictKetType(DictType)->type\n```\n"
     new = old.replace(b"DictKetType", b"DictKeyType")
