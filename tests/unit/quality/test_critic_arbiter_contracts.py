@@ -44,6 +44,28 @@ def test_recorded_models_exposes_prepare_request_for_chunk_fits() -> None:
     assert budget.body  # wire body exists; ValueError would mean does-not-fit
 
 
+def test_published_draft_reaches_arbiter_without_tool_critic() -> None:
+    target = "docs/en/a.md"
+    translated = {target: b"# Published translation\n"}
+    models = _Scripted([json.dumps({"verdict": "GREEN", "findings": []})])
+
+    corrected, final = review_pr(
+        models,
+        critic_model="critic",
+        arbiter_model="arbiter",
+        source_files={"docs/ru/a.md": "# Перевод\n".encode()},
+        translated_files=translated,
+        glossary_files={},
+        validate_files=lambda files: None,
+        use_tool_critic=False,
+    )
+
+    assert corrected == translated
+    assert final.verdict is Verdict.GREEN
+    assert [call.role for call in models.calls] == [ModelRole.ARBITER]
+    assert "# Published translation" in models.calls[0].prompt
+
+
 def test_critic_failure_retries_once_then_marks_unreviewed_red() -> None:
     """REQUIREMENTS §4.1: critic unavailable after retry → RED, not arbiter on raw dump."""
     source = {"docs/ru/a.md": b"# A\n"}

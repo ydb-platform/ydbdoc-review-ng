@@ -3654,6 +3654,7 @@ class RuntimeContent:
             presentation_reference_files=presentation_reference_files,
             delta_scopes=self._markdown_delta_scopes(source_files, translated_files),
             protect_translation_delta=snapshot.mode is Mode.DOC_TRANSLATE,
+            use_tool_critic=False,
         )
         repaired = corrected != translated_files
         files.update(corrected)

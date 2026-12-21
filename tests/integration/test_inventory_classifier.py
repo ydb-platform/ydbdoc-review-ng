@@ -184,6 +184,23 @@ def test_bilingual_inventory_requires_explicit_synchronized_semantic_decision():
     assert not services.pr_exists and services.branch_head is None
 
 
+def test_synchronized_bilingual_examples_keep_localized_sample_literals():
+    rows = [{"filename": PAGE, "status": "modified"},
+            {"filename": TARGET, "status": "modified"}]
+    services = ClassifierServices(rows, [answer(rows)])
+    for path, phrase in ((PAGE, "Как сбросить пароль?"), (TARGET, "How do I reset my password?")):
+        services.before[path] = b"# Example\n"
+        services.after[path] = (
+            f"# Example\n\n```yql\nSELECT Embed('{phrase}', 'fixed-model');\n```\n"
+        ).encode()
+    runtime(services).doc_translate(
+        TranslateWorkflowInput(42, GitSha(services.source), Decimal(10)))
+
+    assert len(services.requests) == 1
+    assert "перевод не требуется" in services.source_comments[0]["body"].lower()
+    assert not services.pr_exists and services.branch_head is None
+
+
 def test_existing_translation_pr_skips_without_direction_call():
     """#55244: doc_translate on an already-translated PR must not nest another PR."""
     rows = [{"filename": PAGE, "status": "modified"}]
@@ -360,14 +377,14 @@ def test_required_resource_is_classified_and_mirrored_without_markdown() -> None
         rows,
         [
             answer(rows, required=True, direction="ru_to_en"),
-            json.dumps({"files": {}}),
             json.dumps({"verdict": "GREEN", "findings": []}),
         ],
     )
     result = runtime(services).doc_translate(
         TranslateWorkflowInput(42, GitSha(services.source), Decimal(10))
     )
-    assert len(services.requests) >= 1
+    assert len(services.requests) == 2
+    assert not any(json.loads(request.body).get("tools") for request in services.requests)
     assert result.verdict.value == "GREEN"
     assert services.pr_exists or services.branch_head is not None
 
@@ -418,13 +435,31 @@ def test_budget_rejection_precedes_classifier():
 
 
 def test_selected_direction_translates_in_same_job_without_another_classifier():
-    services = RuntimeServices()
-    runtime(services).doc_translate(
+    rows = [{"filename": PAGE, "status": "modified"}]
+    services = ClassifierServices(
+        rows,
+        [
+            answer(rows, required=True, direction="ru_to_en"),
+            json.dumps({"replacements": [{"block_id": "block_0002", "new": "New statement.\n"}]}),
+            json.dumps({"verdict": "GREEN", "findings": []}),
+        ],
+    )
+    services.before[PAGE] = "# Heading\n\nСтарое утверждение.\n".encode()
+    services.after[PAGE] = "# Heading\n\nНовое утверждение.\n".encode()
+    services.before[TARGET] = services.after[TARGET] = b"# Heading\n\nOld statement.\n"
+    services.files.update(services.after)
+
+    result = runtime(services).doc_translate(
         TranslateWorkflowInput(42, GitSha(services.source), Decimal(10))
     )
+    assert result.verdict.value == "GREEN"
     assert services.pr_exists
-    assert len([event for event in services.events if event[0] == "CLASSIFIER"]) == 1
-    assert services.files[TARGET] == b"# Translated\n"
+    assert services.files[TARGET] == b"# Heading\n\nNew statement.\n"
+    bodies = [json.loads(request.body) for request in services.requests]
+    assert not any(body.get("tools") for body in bodies)
+    assert [set(request_schema(body)["schema"]["properties"]) for body in bodies] == [
+        {"key", "translation_action", "reason"}, {"replacements"}, {"verdict", "findings"},
+    ]
 
 
 @pytest.mark.parametrize("mixed", [False, True])

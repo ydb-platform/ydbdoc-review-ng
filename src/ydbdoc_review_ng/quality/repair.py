@@ -380,6 +380,7 @@ def review_pr(
     delta_scopes: Mapping[str, PairDeltaScope] | None = None,
     protect_translation_delta: bool = False,
     comment_model: str | None = None,
+    use_tool_critic: bool = True,
 ) -> tuple[dict[str, bytes], CriticResult]:
     """Correct/judge the PR in context-fitting whole source/target pair chunks."""
     original_validate = validate_files
@@ -469,13 +470,15 @@ def review_pr(
     for _source, target in inventory_pairs:
         if translated_files.get(target) is None:
             mark_unreviewed((target,), "missing")
-    critic_chunks = _pack_pair_chunks(pairs, build_request=build_critic, fits=fits)
-    packed_critic = {target for chunk in critic_chunks for _source, target in chunk}
-    for _source, target in pairs:
-        if target not in packed_critic:
-            mark_unreviewed((target,), "context")
-    if not inventory_pairs:
-        critic_chunks = ((),)
+    critic_chunks: tuple[tuple[tuple[str, str], ...], ...] = ()
+    if use_tool_critic:
+        critic_chunks = _pack_pair_chunks(pairs, build_request=build_critic, fits=fits)
+        packed_critic = {target for chunk in critic_chunks for _source, target in chunk}
+        for _source, target in pairs:
+            if target not in packed_critic:
+                mark_unreviewed((target,), "context")
+        if not inventory_pairs:
+            critic_chunks = ((),)
 
     for chunk_pairs in critic_chunks:
         target_paths = tuple(target for _source, target in chunk_pairs)

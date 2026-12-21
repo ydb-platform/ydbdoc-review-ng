@@ -49,6 +49,10 @@ need no translation unless they change meaning. ru_to_en/en_to_ru means that spe
 source delta is missing from the other locale. If both directions are needed or changes
 contradict each other, return conflict. If excerpts do not establish the corresponding
 passage or its meaning, return need_context, never guess a direction or no_translation.
+Compare code examples by meaning. Translated comments and natural-language sample
+values inside string literals are normal localization when the example uses the same
+operation and expresses the same meaning. Preserve substantive differences in
+identifiers, URLs, model names, options and actual technical values.
 Counterpart blocks are retrieval candidates, NOT proven translations. Heading ordinals
 are hints only: translated documents may reorder, insert or omit sections. Check heading
 context and anchors. before_blocks/after_blocks contain whole affected Markdown blocks;
@@ -724,8 +728,10 @@ def classify_pairs(
                 and pair.ru.exists and any(locale == "ru" for locale, _ in units)):
             action = "ru_to_en"
             reason = "RU to EN fallback for uncertain direction. " + reason
-        # Code is synchronized by Python even when a model calls an output fix cosmetic.
-        if action == "no_translation":
+        # A one-sided code change can still need a deterministic mirror. In a
+        # bilingual edit the semantic decision covers both authored examples,
+        # including localized sample values that cannot be compared bytewise.
+        if action == "no_translation" and len({locale for locale, _ in units}) < 2:
             from ydbdoc_review_ng.translation.protected_delta import synchronize_code
             for locale, side, other in (("ru", pair.ru, pair.en), ("en", pair.en, pair.ru)):
                 item = next((f for f in files if side.path in
