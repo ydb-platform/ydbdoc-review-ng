@@ -17,7 +17,6 @@ from _runtime_services import (
     raw_repair_context,
     request_prompt,
     request_schema,
-    translation_pr_files_from_body,
 )
 from test_checkpoint_capture import ENV, CaptureServices
 from test_continue_translation import ContinueServices
@@ -32,7 +31,6 @@ RU = "ydb/docs/ru/core/"
 EN = "ydb/docs/en/core/"
 TOC = "toc.yaml"
 MALFORMED = 'items: [\n  - name: "Unclosed café\n'
-FIXED = "items:\n- name: Corrected complete TOC\n  href: page.md\n"
 
 
 def _runtime(services):
@@ -44,54 +42,23 @@ def _runtime(services):
     )
 
 
-def test_a_critic_malformed_utf8_toc_soft_publishes_on_production_validate() -> None:
-    """§4.1/§7: critic UTF-8 TOC with YAML error must publish; arbiter sees critic bytes.
-
-    Previous tip fix caught TranslationPlanError, but production `_toc` raises
-    RuntimeBoundaryError — so both critic attempts were discarded.
-    """
-
-    class CriticMalformed(CaptureServices):
+def test_a_arbiter_reads_published_python_toc():
+    class ArbiterWitness(CaptureServices):
         def __init__(self):
-            super().__init__(names=("page",), stop=None)
-            self.critic_payloads = [MALFORMED, MALFORMED]
+            super().__init__(names=("page",))
             self.arbiter_seen: list[dict] = []
 
-        def _critic_files_for_chunk(self, drafts, body):
-            files = super()._critic_files_for_chunk(drafts, body)
-            if EN + TOC in files:
-                files[EN + TOC] = self.critic_payloads.pop(0)
-            return files
-
         def model(self, request):
-
             body = json.loads(request.body)
-            if body.get("tools"):
-                return super().model(request)
+            assert not body.get("tools")
             schema = request_schema(body)
-            if schema is not None:
-                props = schema["schema"]["properties"]
-                if "findings" in props:
-                    self.roles.append("arbiter")
-                    seen = json.loads(
-                        raw_repair_context(request_prompt(body), "translation-pr-files")
-                    )
-                    self.arbiter_seen.append(seen)
-                    text = json.dumps({"verdict": "GREEN", "findings": []})
-                    payload = {
-                        "model": "t",
-                        "choices": [
-                            {
-                                "finish_reason": "stop",
-                                "message": {"role": "assistant", "content": text},
-                            }
-                        ],
-                        "usage": {"prompt_tokens": 1, "completion_tokens": 1},
-                    }
-                    return HttpResponse(200, json.dumps(payload).encode(), Decimal(".01"))
+            if schema is not None and "findings" in schema["schema"]["properties"]:
+                self.arbiter_seen.append(
+                    json.loads(raw_repair_context(request_prompt(body), "translation-pr-files"))
+                )
             return super().model(request)
 
-    services = CriticMalformed()
+    services = ArbiterWitness()
     services.changes = [
         {"status": "modified", "filename": RU + "page.md"},
         {"status": "modified", "filename": RU + TOC},
@@ -100,55 +67,32 @@ def test_a_critic_malformed_utf8_toc_soft_publishes_on_production_validate() -> 
         tree[RU + TOC] = b"items:\n- name: Source\n  href: page.md\n"
         tree[EN + TOC] = b"items:\n- name: Old EN\n  href: page.md\n"
         tree[RU + "page.md"] = b"# Source\n"
-        tree[EN + "page.md"] = b"# Old\n"
+        tree[EN + "page.md"] = b"# Old\n\nKeep existing prose.\n"
 
     result = services.translate()
     assert result.verdict is Verdict.GREEN
-    assert "critic" in services.roles and "arbiter" in services.roles
-    published = services.files[EN + TOC].decode("utf-8")
-    assert published == MALFORMED, f"critic UTF-8 must soft-publish, got {published!r}"
-    assert services.arbiter_seen, "arbiter must run"
-    assert services.arbiter_seen[-1].get(EN + TOC) == MALFORMED
+    assert "critic" not in services.roles and "arbiter" in services.roles
+    published = services.files[EN + TOC].decode()
+    assert "href: page.md" in published
+    assert any(chunk.get(EN + TOC) == published for chunk in services.arbiter_seen)
 
 
-def test_a_doc_verify_malformed_branch_toc_reaches_critic() -> None:
-    """§5.2/§7: malformed TOC already on translation head must not fail load_candidate."""
+def test_a_doc_verify_malformed_branch_toc_reaches_arbiter() -> None:
+    """An existing malformed TOC is evaluated without rewriting the pinned branch."""
 
     class VerifyMalformed(CaptureServices):
         def __init__(self):
-            super().__init__(names=("page",), stop=None)
-            self.critic_targets: list[dict] = []
-
-        def _on_critic_tool_session(self, body):
-            super()._on_critic_tool_session(body)
-            self.critic_targets.append(dict(translation_pr_files_from_body(body)))
-
-        def _critic_files_for_chunk(self, drafts, body):
-            files = super()._critic_files_for_chunk(drafts, body)
-            if EN + TOC in files:
-                files[EN + TOC] = FIXED
-            return files
+            super().__init__(names=("page",))
+            self.arbiter_targets: list[dict] = []
 
         def model(self, request):
-
             body = json.loads(request.body)
-            if body.get("tools"):
-                return super().model(request)
+            assert not body.get("tools")
             schema = request_schema(body)
             if schema is not None and "findings" in schema["schema"]["properties"]:
-                self.roles.append("arbiter")
-                text = json.dumps({"verdict": "GREEN", "findings": []})
-                payload = {
-                    "model": "t",
-                    "choices": [
-                        {
-                            "finish_reason": "stop",
-                            "message": {"role": "assistant", "content": text},
-                        }
-                    ],
-                    "usage": {"prompt_tokens": 1, "completion_tokens": 1},
-                }
-                return HttpResponse(200, json.dumps(payload).encode(), Decimal(".01"))
+                self.arbiter_targets.append(
+                    json.loads(raw_repair_context(request_prompt(body), "translation-pr-files"))
+                )
             return super().model(request)
 
     services = VerifyMalformed()
@@ -163,6 +107,7 @@ def test_a_doc_verify_malformed_branch_toc_reaches_critic() -> None:
         tree[EN + "page.md"] = b"# Translated\n"
 
     services.branch_head = services.translated
+    services.pr_exists = True
     bad = MALFORMED.encode("utf-8")
     services.snapshots[services.translated] = {
         RU + "page.md": b"# Source\n",
@@ -176,12 +121,10 @@ def test_a_doc_verify_malformed_branch_toc_reaches_critic() -> None:
         VerifyWorkflowInput(43, GitSha(services.source), GitSha(services.translated))
     )
     assert result.verdict is Verdict.GREEN
-    assert "critic" in services.roles
-    assert services.critic_targets, "critic must receive the branch TOC"
-    assert any(
-        target.get(EN + TOC) == MALFORMED for target in services.critic_targets
-    ), services.critic_targets
-    assert services.files[EN + TOC].decode("utf-8") == FIXED
+    assert services.arbiter_targets
+    assert any(chunk.get(EN + TOC) == MALFORMED for chunk in services.arbiter_targets)
+    assert services.files[EN + TOC] == bad
+    assert services.commits == 0
 
 
 def test_b_full_source_toc_delete_accepts_arbiter_green() -> None:

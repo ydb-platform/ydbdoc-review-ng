@@ -18,7 +18,6 @@ from _runtime_services import (
     raw_repair_context,
     request_prompt,
     request_schema,
-    translation_pr_files_from_body,
 )
 from test_checkpoint_capture import ENV, CaptureServices
 from test_continue_translation import ContinueServices
@@ -111,11 +110,7 @@ def test_verify_already_absent_intentional_toc_delete_keeps_green() -> None:
     class Witness(CaptureServices):
         def __init__(self):
             super().__init__(names=("page",), stop=None)
-            self.critic_targets: list[dict] = []
-
-        def _on_critic_tool_session(self, body):
-            super()._on_critic_tool_session(body)
-            self.critic_targets.append(dict(translation_pr_files_from_body(body)))
+            self.arbiter_targets: list[dict] = []
 
         def model(self, request):
 
@@ -130,6 +125,9 @@ def test_verify_already_absent_intentional_toc_delete_keeps_green() -> None:
                 return super().model(request)
             if "findings" in props:
                 self.roles.append("arbiter")
+                self.arbiter_targets.append(
+                    json.loads(raw_repair_context(request_prompt(body), "translation-pr-files"))
+                )
                 text = json.dumps({"verdict": "GREEN", "findings": []})
             else:
                 return super().model(request)
@@ -157,7 +155,7 @@ def test_verify_already_absent_intentional_toc_delete_keeps_green() -> None:
         tree[RU + TOC] = "items:\n- name: До\n  href: page.md\n".encode()
         tree.pop(EN + TOC, None)
         tree[RU + "page.md"] = "# До правки\n".encode()
-        tree[EN + "page.md"] = b"# Old EN\n"
+        tree[EN + "page.md"] = b"# Old EN\n\nKeep existing prose.\n"
     services.snapshots[services.source] = {
         k: v for k, v in services.snapshots[services.source].items() if k != RU + TOC
     }
@@ -170,7 +168,7 @@ def test_verify_already_absent_intentional_toc_delete_keeps_green() -> None:
     assert not any(row.get("status") == "open" for row in services.rows.values())
 
     services.roles.clear()
-    services.critic_targets.clear()
+    services.arbiter_targets.clear()
     head = services.branch_head
     assert head is not None
     verified = _runtime(services).doc_verify(
@@ -183,9 +181,10 @@ def test_verify_already_absent_intentional_toc_delete_keeps_green() -> None:
     assert not any(row.get("status") == "open" for row in services.rows.values()), (
         "false RED must not open a review checkpoint"
     )
-    for files in services.critic_targets:
+    assert services.arbiter_targets
+    for files in services.arbiter_targets:
         assert EN + TOC not in files or files.get(EN + TOC) is not None, (
-            "intentionally absent TOC must not be a required null in critic map"
+            "intentionally absent TOC must not be a required null in arbiter input"
         )
     qa = [c["body"] for c in comments.by_pr[43] if QA_MARKER in c.get("body", "")]
     assert qa and qa[-1].startswith("🟢"), qa
@@ -253,7 +252,7 @@ def test_verify_already_absent_intentional_toc_delete_yellow_no_checkpoint() -> 
         tree[RU + TOC] = "items:\n- name: До\n  href: page.md\n".encode()
         tree.pop(EN + TOC, None)
         tree[RU + "page.md"] = "# До\n".encode()
-        tree[EN + "page.md"] = b"# Old\n"
+        tree[EN + "page.md"] = b"# Old\n\nKeep existing prose.\n"
     services.snapshots[services.source] = {
         k: v for k, v in services.snapshots[services.source].items() if k != RU + TOC
     }

@@ -9,6 +9,7 @@ from decimal import Decimal
 import pytest
 from _runtime_services import (
     classification_response,
+    delta_translation,
     raw_translation_source,
     replace_response_text,
     request_prompt,
@@ -133,6 +134,14 @@ class ContinueServices(CaptureServices):
             schema_wrapper = request_schema(body)
             if schema_wrapper is not None and "strings" in schema_wrapper["schema"]["properties"]:
                 return response
+            if schema_wrapper is not None and "replacements" in schema_wrapper["schema"]["properties"]:
+                evidence = json.loads(prompt.split("Evidence: ", 1)[1])
+                values = delta_translation(evidence, "Resumed", preserve_suffix=True)
+                if self.invalid_pending and self.invalid_pending in evidence["source_current"]:
+                    values = {"replacements": [{"block_id": "missing", "new": "Invalid patch"}]}
+                return HttpResponse(
+                    200, replace_response_text(response.body, json.dumps(values)), Decimal("0.01")
+                )
             source = raw_translation_source(prompt)
             if schema_wrapper is not None and all(
                 key.startswith("segment_") for key in schema_wrapper["schema"]["properties"]
@@ -672,7 +681,7 @@ def test_invalid_checkpoint_stops_public_workflow_before_models_or_mutations(fau
     assert services.audit[-1]["status"] == "failed"
 
 
-@pytest.mark.parametrize("failure", ["translate", "critic", "publish", "report", "attempt"])
+@pytest.mark.parametrize("failure", ["translate", "publish", "report", "attempt"])
 def test_infrastructure_failure_does_not_create_another_checkpoint(failure):
     services = ContinueServices(stop="translation")
     saved = services.stop_and_continue()
@@ -1026,14 +1035,14 @@ def test_resource_only_red_checkpoint_is_continuable() -> None:
         def model(self, request):
             body = json.loads(request.body)
             role = _model_role(body)
-            if role == "critic" and not self.continuing:
+            if role == "arbiter" and not self.continuing:
                 self.roles.append(role)
                 payload = {
                     "model": "t",
                     "choices": [
                         {
                             "finish_reason": "length",
-                            "message": {"role": "assistant", "content": '{"files":{}}'},
+                            "message": {"role": "assistant", "content": '{"verdict":"GREEN","findings":[]}'},
                         }
                     ],
                     "usage": {"prompt_tokens": 1, "completion_tokens": 1},
@@ -1051,7 +1060,7 @@ def test_resource_only_red_checkpoint_is_continuable() -> None:
     assert services.translate().verdict is Verdict.RED
     checkpoint = services.checkpoint()
     assert checkpoint.scope_target_paths == ()
-    assert any(path.value.endswith("chart.png") for path in checkpoint.state.review_paths)
+    assert any(path.value == EN + "chart.png" for path in checkpoint.state.review_paths)
 
     services.continuing = True
     services.stop = None

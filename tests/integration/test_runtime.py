@@ -141,17 +141,6 @@ class WholePRServices(InstalledContinueServices):
                 "  - name: Target only\n    href: target-only.md\n"
             ),
         }
-        self.corrected_files = {
-            "ydb/docs/en/core/a.md": "# Corrected A\n\nCorrect alpha.\n\nUnchanged A.\n",
-            "ydb/docs/en/core/b.md": (
-                "# Corrected B\n\nCorrect alpha relationship.\n\nUnchanged B.\n"
-            ),
-            "ydb/docs/en/core/toc.yaml": (
-                "items:\n  - name: Draft A\n    href: a.md\n"
-                "  - name: Draft B\n    href: b.md\n"
-                "  - name: Target only\n    href: target-only.md\n"
-            ),
-        }
         self.glossary = {
             "ydb/docs/ru/core/concepts/glossary.md": (
                 "# Glossary RU\n" + "Full definition.\n" * 900 + "Tail alpha definition.\n"
@@ -169,7 +158,7 @@ class WholePRServices(InstalledContinueServices):
                 {
                     "reason": "Residual alpha detail.",
                     "expected_correction": "Clarify alpha detail.",
-                    "searchable_snippet": "Correct alpha.",
+                    "searchable_snippet": "Draft alpha.",
                     "target_path": "ydb/docs/en/core/a.md",
                 }
             ]
@@ -181,20 +170,13 @@ class WholePRServices(InstalledContinueServices):
                 {
                     "reason": "Residual relationship detail.",
                     "expected_correction": "Clarify relationship detail.",
-                    "searchable_snippet": "Correct alpha relationship.",
+                    "searchable_snippet": "Draft alpha relationship.",
                     "target_path": "ydb/docs/en/core/b.md",
                 }
             ]
         )
-        # One pair per critic/arbiter chunk (§4.1 packing).
+        # One arbiter request per article pair.
         self.semantic_responses = [
-            {"files": {"ydb/docs/en/core/a.md": self.corrected_files["ydb/docs/en/core/a.md"]}},
-            {"files": {"ydb/docs/en/core/b.md": self.corrected_files["ydb/docs/en/core/b.md"]}},
-            {
-                "files": {
-                    "ydb/docs/en/core/toc.yaml": self.corrected_files["ydb/docs/en/core/toc.yaml"]
-                }
-            },
             {"verdict": verdict, "findings": findings_a},
             {"verdict": verdict if findings_b else "GREEN", "findings": findings_b},
             {"verdict": "GREEN", "findings": []},
@@ -289,23 +271,24 @@ class WholePRServices(InstalledContinueServices):
         )
 
 
-def test_runtime_full_pr_critic_and_arbiter_share_exact_complete_inputs():
+def test_runtime_arbiter_receives_exact_complete_pinned_inputs():
     from _runtime_services import raw_repair_context
 
     services = WholePRServices()
     result = services.verify()
     assert result.verdict.value == "GREEN"
     assert not services.semantic_responses
-    # requests stores (prompt, schema); tool critic has schema None from request_schema.
-    critic_reqs = [(p, s) for p, s in services.requests if s is None]
-    arbiter_reqs = [(p, s) for p, s in services.requests if s is not None]
-    assert len(critic_reqs) >= 3
-    assert len(arbiter_reqs) == 3
-    first_prompt, _ = critic_reqs[0]
-    assert "ydb/docs/ru/core/a.md" in first_prompt
-    assert "<project-glossary>" in first_prompt
-    for path in ("ydb/docs/en/core/a.md", "ydb/docs/en/core/b.md"):
-        assert services.files[path] == services.corrected_files[path].encode()
+    assert len(services.requests) == 3
+    targets = {}
+    for prompt, schema in services.requests:
+        assert set(schema["schema"]["properties"]) == {"verdict", "findings"}
+        targets.update(json.loads(raw_repair_context(prompt, "translation-pr-files")))
+    assert "<project-glossary>" in services.requests[0][0]
+    assert targets == services.target_files
+    assert services.files == {
+        path: value.encode()
+        for path, value in (services.source_files | services.target_files | services.glossary).items()
+    }
     assert len(services.comments) == 1
 
 
@@ -331,8 +314,7 @@ def test_repository_checks_do_not_change_semantic_verdict(verdict, check_conclus
     result = services.verify()
     assert result.verdict.value == verdict
     assert verdict in services.comments[0]["body"]
-    # Tool critic emits multiple turns per pair; count must ignore CI conclusions.
-    assert len(services.requests) >= 2
+    assert len(services.requests) == 3
     assert all("build-docs" not in prompt for prompt, _schema in services.requests)
 
 
@@ -1208,9 +1190,9 @@ def test_t017_r07_target_absent_noop_checks_pinned_target(
         for method, path in services.events
         if method == "GET"
     )
-    # §4.1 / §5.2: zero-text verify still runs critic {"files":{}} + arbiter.
+    # Zero-text verify still invokes the arbiter.
     if expected_exit == 0:
-        assert ("CRITIC", ("tools",)) in services.events
+        assert ("CRITIC", ("tools",)) not in services.events
         assert ("MODEL", ("verdict", "findings")) in services.events
     if expected_exit:
         assert services.audit[-1]["error"] == "load_candidate_failed"
@@ -1403,9 +1385,9 @@ def test_t017_n01_real_verify_rejects_sentence_final_filename_change() -> None:
         dispatcher=runtime,
     )
 
-    # Soft structure diagnostics: filename drift reaches critic/arbiter (§5.1/§5.2).
+    # Soft structure diagnostics: filename drift reaches the arbiter (§5.1/§5.2).
     assert result == 0
-    assert ("CRITIC", ("tools",)) in services.events
+    assert ("CRITIC", ("tools",)) not in services.events
     assert ("MODEL", ("verdict", "findings")) in services.events
     assert services.audit[-1]["status"] == "succeeded"
 
@@ -1444,9 +1426,9 @@ def _assert_t017_q01_real_verify_rejects_literal_change(source: bytes) -> None:
         dispatcher=runtime,
     )
 
-    # Soft structure diagnostics: protected literal drift reaches critic/arbiter.
+    # Soft structure diagnostics: protected literal drift reaches the arbiter.
     assert result == 0
-    assert ("CRITIC", ("tools",)) in services.events
+    assert ("CRITIC", ("tools",)) not in services.events
     assert ("MODEL", ("verdict", "findings")) in services.events
     assert services.audit[-1]["status"] == "succeeded"
 
@@ -2258,8 +2240,7 @@ def test_runtime_canonical_file_operations_have_shipped_producer(operation):
     )
     result = runtime.doc_translate(TranslateWorkflowInput(42, GitSha(services.source), Decimal(10)))
     assert result.final_commit_sha == GitSha(services.translated)
-    # Critic is tool-based (CRITIC events); arbiter remains MODEL findings.
-    assert any(event[0] == "CRITIC" for event in services.events) or operation == "removed"
+    assert not any(event[0] == "CRITIC" for event in services.events)
     assert any(
         event == ("MODEL", ("verdict", "findings")) for event in services.events
     )
@@ -2451,7 +2432,7 @@ def test_critic_edit_is_validated_then_published_once_before_pr():
     assert "RUB" in services.comments[0]["body"]
 
 
-def test_runtime_never_reports_green_after_branch_moves_during_critic():
+def test_runtime_never_reports_green_after_branch_moves_during_arbiter():
     from ydbdoc_review_ng.cli import main
     from ydbdoc_review_ng.runtime import create_runtime
 
@@ -2468,6 +2449,7 @@ def test_runtime_never_reports_green_after_branch_moves_during_critic():
             return response
 
     services = Services()
+    services.files.pop("ydb/docs/en/core/page.md")
     runtime = create_runtime(
         environment={
             "GITHUB_ACTOR": "m",
@@ -2486,7 +2468,7 @@ def test_runtime_never_reports_green_after_branch_moves_during_critic():
         )
         == 1
     )
-    # Soft-publish may create the translation PR before critic; head move fails at report.
+    # Publication precedes review. A head move during review fails before reporting.
     assert services.audit[-1]["status"] == "failed"
     assert not any(
         "GREEN" in (comment.get("body") or "") for comment in services.comments

@@ -168,6 +168,22 @@ def translated_markdown(prompt, word="Translated", *, preserve_suffix=False):
     return rewrite_markdown(raw_translation_source(prompt), word, preserve_suffix=preserve_suffix)
 
 
+def delta_translation(evidence, word="Translated", *, preserve_suffix=False):
+    first, *_ = evidence["target_blocks"]
+    source = evidence["source_current"]
+    replacement = rewrite_markdown(source, word, preserve_suffix=preserve_suffix)
+    # The fixture changes the leading block and preserves an existing tail.
+    # A new protected code block must be referenced by its exact wire token.
+    heading = replacement.split("\n\n", 1)[0].rstrip("\n") + "\n"
+    if evidence["required_new_code"]:
+        heading += "\n" + "\n".join(evidence["required_new_code"]) + "\n"
+    separator = "\n" if first["text"].endswith("\n\n") else ""
+    edits = [] if replacement == evidence["current_target"] else [
+        {"block_id": first["block_id"], "new": heading + separator}
+    ]
+    return {"replacements": edits}
+
+
 class RuntimeServices:
     """Remote service responses, not a substitute workflow or content adapter."""
 
@@ -418,9 +434,7 @@ class RuntimeServices:
                 values = classification_response(prompt)
             elif "replacements" in properties:
                 evidence = json.loads(prompt.split("Evidence: ", 1)[1])
-                target = evidence["current_target"]
-                translated = rewrite_markdown(evidence["source_current"], "Translated")
-                values = {"replacements": [{"old": target.rstrip("\n"), "new": translated.rstrip("\n")}]}
+                values = delta_translation(evidence)
             elif "strings" in properties and type(properties["strings"]) is dict:
                 values = toc_string_translations(prompt, schema["schema"])
             elif properties and all(key.startswith("segment_") for key in properties):

@@ -21,11 +21,10 @@ from ydbdoc_review_ng.domain import (
     SnapshotRef,
 )
 from ydbdoc_review_ng.locales import PairKey
-from ydbdoc_review_ng.parser.markdown import build_markdown_plan
-from ydbdoc_review_ng.publication import FileChange, PublicationPlan
-from ydbdoc_review_ng.quality import QualityInputError, Verdict
-from ydbdoc_review_ng.repository import BaseBranch, PullRequestState, ResolvedRepositorySnapshots
 from ydbdoc_review_ng.models import ModelCallResult
+from ydbdoc_review_ng.parser.markdown import build_markdown_plan
+from ydbdoc_review_ng.quality import Verdict
+from ydbdoc_review_ng.repository import BaseBranch, PullRequestState, ResolvedRepositorySnapshots
 from ydbdoc_review_ng.runtime import RecordedModels, RuntimeSource
 from ydbdoc_review_ng.runtime_content import (
     Document,
@@ -46,7 +45,6 @@ from ydbdoc_review_ng.scope import (
 from ydbdoc_review_ng.translation import build_translation_request
 from ydbdoc_review_ng.translation_plan import (
     TranslationPlan,
-    TranslationPlanError,
     build_translation_plan,
 )
 
@@ -149,12 +147,11 @@ def review_fixture():
 
 
 @pytest.mark.parametrize("files", [{}, {EN + "removed.md": None}])
-def test_empty_review_still_invokes_critic_and_arbiter(files):
-    """REQUIREMENTS §4.1: zero text pairs → critic {files:{}} + arbiter (#15)."""
+def test_empty_review_still_invokes_arbiter(files):
+    """REQUIREMENTS §4.1: Resource-only and delete-only work still reaches the arbiter."""
     content, _reader = frozen_content({}, {RU + "removed.md": "removed"})
     models = FifoModels(
         [
-            json.dumps({"files": {}}),
             json.dumps({"verdict": "GREEN", "findings": []}),
         ]
     )
@@ -163,7 +160,7 @@ def test_empty_review_still_invokes_critic_and_arbiter(files):
 
     result = content.review(content.plans.preparation.snapshot, candidate)
 
-    assert [call.role.value for call in models.calls] == ["critic", "arbiter"]
+    assert [call.role.value for call in models.calls] == ["arbiter"]
     assert result.final.verdict is Verdict.GREEN
     assert result.final.findings == ()
 
@@ -185,9 +182,7 @@ def test_empty_review_without_manifest_stays_noop():
 @pytest.mark.parametrize("verdict", ["GREEN", "YELLOW", "RED"])
 def test_runtime_reviews_one_pair_per_call_and_preserves_arbiter_verdict(verdict):
     content, candidate = review_fixture()
-    content.environment = {"YDBDOC_MAX_CRITIC_REQUEST_CHARACTERS": "1"}
     content.review_paths = (RepoPath(EN + "b.md"),)
-    corrected = {EN + name: "# BlobDepot\n\nUse `BlobDepot`.\n" for name in ("a.md", "b.md")}
     findings = (
         []
         if verdict == "GREEN"
@@ -202,60 +197,41 @@ def test_runtime_reviews_one_pair_per_call_and_preserves_arbiter_verdict(verdict
     )
     models = FifoModels(
         [
-            json.dumps({"files": {EN + "a.md": corrected[EN + "a.md"]}}),
-            json.dumps({"files": {EN + "b.md": corrected[EN + "b.md"]}}),
             json.dumps({"verdict": "GREEN", "findings": []}),
             json.dumps({"verdict": verdict, "findings": findings}),
         ]
     )
     content.models = models
     result = content.review(content.plans.preparation.snapshot, candidate)
-    assert unpack(result.final_candidate) == {
-        path: text.encode() for path, text in corrected.items()
-    }
+    assert result.final_candidate == candidate.content
     assert result.final.verdict is Verdict(verdict)
-    assert result.repair_applied
-    critic_calls = [call for call in models.calls if call.role is ModelRole.CRITIC]
-    arbiter_calls = [call for call in models.calls if call.role is ModelRole.ARBITER]
-    assert len(critic_calls) >= 2
-    assert len(arbiter_calls) == 2
-    assert prompt_map(arbiter_calls[1], "translation-pr-files") == {
-        EN + "b.md": corrected[EN + "b.md"]
+    assert not result.repair_applied
+    assert [call.role for call in models.calls] == [ModelRole.ARBITER] * 2
+    assert prompt_map(models.calls[1], "translation-pr-files") == {
+        EN + "b.md": unpack(candidate.content)[EN + "b.md"].decode()
     }
-    assert tuple(item.target_path.value for item in result.accepted_maps) == (
-        EN + "a.md",
-        EN + "b.md",
-    )
 
 
 @pytest.mark.parametrize("has_document_plans", [True, False])
-def test_invalid_second_file_retries_then_marks_unreviewed_red(has_document_plans):
-    """REQUIREMENTS §4.1: invalid critic after retry → RED; raw draft is not success."""
+def test_invalid_second_arbiter_response_preserves_draft_and_marks_red(has_document_plans):
     content, candidate = review_fixture()
     if not has_document_plans:
         content.documents = ()
-    good_a = "# BlobDepot\n\nUse `BlobDepot`.\n"
     models = FifoModels(
         [
-            json.dumps({"files": {EN + "a.md": good_a}}),
-            ModelCallResult("not-tools", None, ()),
-            ModelCallResult("not-tools", None, ()),
             json.dumps({"verdict": "GREEN", "findings": []}),
+            ModelCallResult("invalid verdict", None, ()),
         ]
     )
     content.models = models
     result = content.review(content.plans.preparation.snapshot, candidate)
-    assert any(call.role.value == "critic" for call in models.calls)
-    assert any(call.role.value == "arbiter" for call in models.calls)
+    assert [call.role for call in models.calls] == [ModelRole.ARBITER] * 2
     assert result.final.verdict is Verdict.RED
-    # Draft bytes preserved for the unreviewed path, but status is honest RED.
-    assert unpack(result.final_candidate)[EN + "b.md"] == b"# Depot\n\nUse `BlobDepot`.\n"
-    assert unpack(result.final_candidate)[EN + "a.md"] == good_a.encode()
+    assert tuple(item.target_path for item in result.final.findings) == (EN + "b.md",)
+    assert result.final_candidate == candidate.content
 
 
-@pytest.mark.parametrize("invalid_change", [None, "href", "delete-target-only"])
-def test_runtime_applies_complete_toc_including_href_corrections(invalid_change):
-    """REQUIREMENTS §3.6/§4.1: critic may rewrite TOC href/hierarchy (#7)."""
+def test_runtime_passes_complete_toc_to_arbiter():
     from tests.unit.test_translation_plan import (
         change,
         entry,
@@ -299,61 +275,14 @@ def test_runtime_applies_complete_toc_including_href_corrections(invalid_change)
         translation_plan=plan,
     )
     candidate = WorkflowCandidate(pack({**unpack(candidate.content), EN + "toc.yaml": toc}), None)
-    corrected = {EN + name: "# BlobDepot\n\nUse `BlobDepot`.\n" for name in ("a.md", "b.md")}
-    corrected[EN + "toc.yaml"] = (
-        "items:\n- name: Correct "
-        + label
-        + "\n  href: "
-        + ("wrong.md" if invalid_change == "href" else "a.md")
-        + (
-            "\n"
-            if invalid_change == "delete-target-only"
-            else "\n- name: Target only\n  href: extra.md\n"
-        )
-    )
-    models = FifoModels(
-        [
-            json.dumps({"files": {EN + "a.md": corrected[EN + "a.md"]}}),
-            json.dumps({"files": {EN + "b.md": corrected[EN + "b.md"]}}),
-            json.dumps({"files": {EN + "toc.yaml": corrected[EN + "toc.yaml"]}}),
-            json.dumps({"files": {EN + "toc.yaml": corrected[EN + "toc.yaml"]}}),
-            json.dumps({"verdict": "GREEN", "findings": []}),
-            json.dumps({"verdict": "GREEN", "findings": []}),
-            json.dumps({"verdict": "GREEN", "findings": []}),
-        ]
-        if invalid_change == "delete-target-only"
-        else [
-            json.dumps({"files": {EN + "a.md": corrected[EN + "a.md"]}}),
-            json.dumps({"files": {EN + "b.md": corrected[EN + "b.md"]}}),
-            json.dumps({"files": {EN + "toc.yaml": corrected[EN + "toc.yaml"]}}),
-            json.dumps({"verdict": "GREEN", "findings": []}),
-            json.dumps({"verdict": "GREEN", "findings": []}),
-            json.dumps({"verdict": "GREEN", "findings": []}),
-        ]
-    )
+    verdict = json.dumps({"verdict": "GREEN", "findings": []})
+    models = FifoModels([verdict] * 3)
     content.models = models
     result = content.review(preparation.snapshot, candidate)
-    if invalid_change == "delete-target-only":
-        # Invalid critic TOC after retry is unreviewed RED; MD reviews may still apply.
-        assert result.final.verdict is Verdict.RED
-        assert models.calls[0].role is ModelRole.CRITIC
-        assert models.calls[1].role is ModelRole.CRITIC
-        assert [call.role for call in models.calls if call.role is ModelRole.CRITIC].count(
-            ModelRole.CRITIC
-        ) >= 3
-        return
-    toc_calls = [
-        call
-        for call in models.calls
-        if call.role is ModelRole.CRITIC
-        and EN + "toc.yaml" in prompt_map(call, "translation-pr-files")
-    ]
-    assert toc_calls
-    assert prompt_map(toc_calls[0], "translation-pr-files") == {
-        EN + "toc.yaml": toc.decode()
-    }
-    final_files = {path: text.encode() for path, text in corrected.items()}
-    assert unpack(result.final_candidate) == final_files
+    assert result.final.verdict is Verdict.GREEN
+    assert [call.role for call in models.calls] == [ModelRole.ARBITER] * 3
+    assert prompt_map(models.calls[-1], "translation-pr-files") == {EN + "toc.yaml": toc.decode()}
+    assert result.final_candidate == candidate.content
 
 
 def test_pr_inputs_use_current_pinned_source_not_diff_or_preimage() -> None:
@@ -548,7 +477,6 @@ def test_runtime_publishes_and_validates_comment_only_translation():
     content, _ = frozen_content({(CURRENT, RU + "a.md"): draft.encode()},
                                 {RU + "a.md": "modified"})
     content.models = ScriptedModels([
-        json.dumps({"files": {EN + "a.md": draft}}),
         '{"c0":"Use writer"}',
         '{"verdict":"GREEN","findings":[]}',
     ])

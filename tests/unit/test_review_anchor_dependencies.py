@@ -1,4 +1,4 @@
-"""Failed article dependencies remain recoverable before critic publication."""
+"""Failed article dependencies remain recoverable before publication."""
 
 import json
 from dataclasses import replace
@@ -12,7 +12,6 @@ from ydbdoc_review_ng.application import WorkflowCandidate
 from ydbdoc_review_ng.continuation import SourceSemanticAction
 from ydbdoc_review_ng.domain import FilePair, GitSha, Locale, RepoPath
 from ydbdoc_review_ng.locales import PairKey
-from ydbdoc_review_ng.models import AttemptError, ModelCallResult
 from ydbdoc_review_ng.parser.markdown import build_markdown_plan
 from ydbdoc_review_ng.publication import GitPublicationAdapter, PublicationContext
 from ydbdoc_review_ng.quality import Verdict
@@ -96,7 +95,7 @@ def anchor_review_fixture(sources, published):
 
 
 @pytest.mark.parametrize("dependency_ready", [False, True])
-def test_critic_dependency_validation_preserves_publication_and_checkpoint(dependency_ready):
+def test_review_preserves_published_dependencies_and_checkpoints_missing_paths(dependency_ready):
     sources = {
         "a.md": b"# Metrics\n\n## Aggregation {#topic-aggregation}\n",
         "b.md": b"# Diagnostics\n\nSee [aggregation](a.md#topic-aggregation).\n",
@@ -104,20 +103,11 @@ def test_critic_dependency_validation_preserves_publication_and_checkpoint(depen
     }
     published = {EN + "c.md": sources["c.md"]}
     if dependency_ready:
-        published.update({EN + "a.md": b"# Metrics\n", EN + "b.md": sources["b.md"]})
+        published.update({EN + name: sources[name] for name in ("a.md", "b.md")})
     content, snapshot, published, commits, current_head = anchor_review_fixture(sources, published)
     candidate = WorkflowCandidate(pack({EN + "a.md": None, EN + "b.md": None, **published}), None)
-    failed = ModelCallResult(None, AttemptError.TRANSPORT, ())
-    script = (
-        [json.dumps({"files": {EN + "a.md": sources["a.md"].decode()}})]
-        if dependency_ready
-        else [failed, failed]
-    )
-    correction = json.dumps({"files": {EN + "b.md": sources["b.md"].decode()}})
-    script += [correction] if dependency_ready else [correction, correction]
-    script += [json.dumps({"files": {EN + "c.md": sources["c.md"].decode()}})]
-    script += [json.dumps({"verdict": "GREEN", "findings": []})] * (3 if dependency_ready else 1)
-    content.models = FifoModels(script)
+    verdict = json.dumps({"verdict": "GREEN", "findings": []})
+    content.models = FifoModels([verdict] * (3 if dependency_ready else 1))
 
     review = content.review(snapshot, candidate)
 
@@ -179,19 +169,7 @@ def test_initial_partial_translation_defers_dependency_chain_and_checkpoints(mon
     traces = capsys.readouterr().err
     assert traces.count('"code":"blocked_dependency"') == 2
 
-    failed = ModelCallResult(None, AttemptError.TRANSPORT, ())
-    content.models = FifoModels(
-        [
-            failed,
-            failed,
-            failed,
-            failed,
-            json.dumps({"files": {EN + "c.md": sources["c.md"].decode()}}),
-            failed,
-            failed,
-            json.dumps({"verdict": "GREEN", "findings": []}),
-        ]
-    )
+    content.models = FifoModels([json.dumps({"verdict": "GREEN", "findings": []})])
     review = content.review(snapshot, candidate)
     assert review.final.verdict is Verdict.RED
     assert unpack(review.final_candidate) == unpack(candidate.content)

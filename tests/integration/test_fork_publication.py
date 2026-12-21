@@ -35,6 +35,7 @@ class ForkServices(RuntimeServices):
 
 def test_translate_uses_fork_for_all_git_mutations_and_keeps_pr_upstream():
     services = ForkServices()
+    services.files.pop("ydb/docs/en/core/page.md")
     result = create_runtime(environment=ENV, ydb_executor=services,
         github_transport=services.github, model_transport=services.model).doc_translate(
             TranslateWorkflowInput(42, GitSha(services.source), Decimal(10)))
@@ -100,6 +101,7 @@ def test_deployed_action_publishes_to_upstream():
     action = yaml.safe_load((Path(__file__).parents[2] / ".github/actions/doc-review/action.yml").read_text())
     step = next(s for s in action["runs"]["steps"] if "-m ydbdoc_review_ng.cli" in s.get("run", ""))
     services = RuntimeServices()
+    services.files.pop("ydb/docs/en/core/page.md")
     wire = []
     def transport(method, path, payload):
         wire.append((method, path, payload))

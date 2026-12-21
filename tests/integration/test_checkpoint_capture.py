@@ -12,6 +12,7 @@ import pytest
 from _runtime_services import (
     RuntimeServices,
     classification_response,
+    delta_translation,
     raw_repair_context,
     raw_translation_draft,
     request_prompt,
@@ -27,14 +28,13 @@ from ydbdoc_review_ng.application import TranslateWorkflowInput, VerifyWorkflowI
 from ydbdoc_review_ng.continuation import (
     ContinuationStage,
     ContinuationStateError,
-    candidate_sha256,
 )
 from ydbdoc_review_ng.domain import GitSha, RepoPath
 from ydbdoc_review_ng.models import HttpResponse
 from ydbdoc_review_ng.persistence import PersistenceError, YdbPersistence, semantic_stop_error
 from ydbdoc_review_ng.quality import Verdict
 from ydbdoc_review_ng.runtime import RuntimeSource, create_runtime
-from ydbdoc_review_ng.runtime_content import RuntimeContent, pack, unpack
+from ydbdoc_review_ng.runtime_content import RuntimeContent, unpack
 from ydbdoc_review_ng.runtime_continue import replay_continue
 from ydbdoc_review_ng.runtime_github import GitHubBackend
 
@@ -55,6 +55,9 @@ class CaptureServices(RuntimeServices):
             for name in names
             for locale, text in (("ru", "Source"), ("en", "Old"))
         }
+        for path, content in self.files.items():
+            if "/en/" in path:
+                self.files[path] = content + b"\nExisting translation context.\n"
         self.changes = [
             {"status": "modified", "filename": f"ydb/docs/ru/core/{name}.md"} for name in names
         ]
@@ -252,15 +255,10 @@ class CaptureServices(RuntimeServices):
             role = "translate"
             self.translations += 1
             evidence = json.loads(prompt.split("\nEvidence: ", 1)[1])
-            # Both unilateral and bilingual updates now use the same delta protocol.
             assert evidence["source_delta"]
-            assert evidence["source_current"].startswith("# ")
-            target = evidence["current_target"]
-            assert target.startswith("# ")
-            replacements = [] if target == "# Translated\n" else [
-                {"old": target[2:].strip(), "new": "Translated"}
-            ]
-            values = {"replacements": replacements}
+            values = delta_translation(evidence)
+            if self.stop in {"translation", "translation_assembly"} and self.translations >= 2:
+                values = {"replacements": [{"block_id": "missing", "new": "Invalid patch"}]}
         elif "strings" in schema["properties"]:
             role = "translate"
             self.translations += 1
@@ -439,7 +437,7 @@ def test_direction_stop_is_strict_and_warns_before_saving():
 
 
 @pytest.mark.parametrize("stop", ["translation", "translation_assembly"])
-def test_partial_translation_failure_soft_publishes_successes_and_nulls_for_critic(stop):
+def test_partial_translation_failure_publishes_successes_and_saves_pending_paths(stop):
     """REQUIREMENTS §5.1: partial model-fail still publishes; failed paths = null."""
     services = CaptureServices(stop=stop)
     services.changes.append({"status": "removed", "filename": "ydb/docs/ru/core/z.md"})
@@ -448,31 +446,16 @@ def test_partial_translation_failure_soft_publishes_successes_and_nulls_for_crit
 
     result = services.translate()
 
-    assert result.verdict is Verdict.GREEN
+    assert result.verdict is Verdict.RED
     assert services.commits >= 1
-    assert "critic" in services.roles and "arbiter" in services.roles
-    assert services.files["ydb/docs/en/core/a.md"].startswith(b"#")
-    # Failed translator targets must not wipe an existing counterpart as a deletion.
-    assert services.files.get("ydb/docs/en/core/b.md") is not None
-    assert services.rows == {}
-
-
-def test_critic_revert_to_base_bytes_replaces_published_translator_draft() -> None:
-    """P0 / REQUIREMENTS §4.1: GREEN must describe bytes that land on the branch.
-
-    Translator publishes a draft; critic returns content identical to the old
-    base. Publication must still overwrite the draft so arbiter GREEN matches
-    the remote translation branch.
-    """
-    services = CaptureServices(names=("a",), stop="critic_reverts_to_base")
-
-    result = services.translate()
-
-    assert result.verdict is Verdict.GREEN
-    assert services.roles == ["direction", "translate", "critic", "arbiter"]
-    assert services.commits == 2
-    assert services.files["ydb/docs/en/core/a.md"] == b"# Old a\n"
-    assert services.snapshots[services.branch_head]["ydb/docs/en/core/a.md"] == b"# Old a\n"
+    assert "critic" not in services.roles and "arbiter" in services.roles
+    assert services.files["ydb/docs/en/core/a.md"].startswith(b"# Translated")
+    # A missing replacement never deletes or overwrites the existing counterpart.
+    assert services.files["ydb/docs/en/core/b.md"].startswith(b"# Old b")
+    assert services.checkpoint().state.pending_paths == (
+        RepoPath("ydb/docs/en/core/b.md"),
+        RepoPath("ydb/docs/en/core/c.md"),
+    )
 
 
 def test_structured_translation_restores_known_placeholder_before_review() -> None:
@@ -481,21 +464,21 @@ def test_structured_translation_restores_known_placeholder_before_review() -> No
     target_path = "ydb/docs/en/core/a.md"
     for files in [services.files, *services.snapshots.values()]:
         files[source_path] = b"# Source `CPUTime`\n"
-        files[target_path] = b"# Old\n"
+        files.pop(target_path, None)
 
     result = services.translate()
 
     assert result.verdict is Verdict.GREEN
-    assert services.roles == ["direction", "translate", "critic", "arbiter"]
-    assert services.critics == 1
+    assert services.roles == ["direction", "translate", "arbiter"]
     assert services.commits == 1
     assert services.files[target_path] == b"# Translated `CPUTime`\n"
 
 
 @pytest.mark.parametrize("mode", ["translate", "verify"])
-def test_review_red_saves_final_repair_map_exact_published_candidate_and_unresolved_paths(mode):
+def test_review_red_saves_exact_published_candidate_and_unresolved_paths(mode):
     services = CaptureServices(stop="review")
     if mode == "verify":
+        services.pr_exists = True
         services.branch_head = services.translated
         services.snapshots[services.translated] = {
             p: b"# Translated\n" if "/en/" in p else content
@@ -507,13 +490,13 @@ def test_review_red_saves_final_repair_map_exact_published_candidate_and_unresol
     else:
         result = services.translate()
     checkpoint = services.checkpoint()
-    assert result.verdict is Verdict.RED and result.repair_applied
+    assert result.verdict is Verdict.RED and not result.repair_applied
     assert checkpoint.state.stage is ContinuationStage.REVIEW
     assert checkpoint.target_sha == result.final_commit_sha == GitSha(services.branch_head)
     assert checkpoint.state.target_sha == checkpoint.target_sha
     assert checkpoint.trigger_pr == 43
     assert checkpoint.state.review_paths == (RepoPath("ydb/docs/en/core/b.md"),)
-    assert services.files["ydb/docs/en/core/a.md"] == b"# Corrected\n"
+    assert services.snapshots[services.branch_head]["ydb/docs/en/core/a.md"].startswith(b"# Translated\n")
     assert services.saved_after_comment and services.comments[-1]["body"].startswith("🔴 RED\n")
     assert services.audit[-1]["status"] in {"succeeded", "failed"}
 
@@ -553,10 +536,10 @@ def test_provider_non_final_translation_is_rejected_before_publication():
 
     attempts = [row for row in services.audit if "attempt_id" in row]
     # Soft-publish (§5.1): translator NON_FINAL becomes a null path.
-    # Critic NON_FINAL (§4) marks the chunk unreviewed → RED + checkpoint.
+    # Missing targets are unreviewed until a continuation translates them.
     assert result.verdict is Verdict.RED
     assert "translate" in services.roles
-    assert "critic" in services.roles
+    assert "critic" not in services.roles and "arbiter" not in services.roles
     translate_attempts = [row for row in attempts if row["role"] == "translate"]
     assert translate_attempts and all(row["error"] == "non_final" for row in translate_attempts)
     assert services.commits == 0 and services.blobs == {} and services.tree == []
@@ -577,14 +560,14 @@ def test_red_pure_rename_replays_whole_counterpart_as_a_complete_document():
         files["ydb/docs/en/core/old.md"] = files.pop("ydb/docs/en/core/a.md")
     assert services.translate().verdict is Verdict.RED
     checkpoint = services.checkpoint()
-    assert services.files["ydb/docs/en/core/a.md"] == b"# Old a\n"
+    assert services.files["ydb/docs/en/core/a.md"] == b"# Old a\n\nExisting translation context.\n"
     assert checkpoint.state.review_paths == (RepoPath("ydb/docs/en/core/a.md"),)
     assert checkpoint.state.target_sha == checkpoint.target_sha
     source = RuntimeSource(ENV, GitHubBackend(services.github))
     content = RuntimeContent(source, None, ENV)
     replay = replay_continue(content, checkpoint)
-    assert [item.translated_markdown for item in replay.accepted_documents] == ["# Old a\n"]
-    assert services.roles == ["direction", "critic", "arbiter"]
+    assert [item.translated_markdown for item in replay.accepted_documents] == ["# Old a\n\nExisting translation context.\n"]
+    assert services.roles == ["direction", "arbiter"]
     with pytest.raises(PersistenceError, match="scope selection"):
         replay_continue(
             content,
@@ -630,7 +613,7 @@ def test_verify_red_rename_keeps_replayable_metadata_candidate():
     ]
 
 
-def test_successfully_repaired_pure_rename_replays_the_new_map():
+def test_pure_rename_replays_published_bytes():
     services = CaptureServices(names=("a", "b"), stop="review")
     services.changes[0] = {
         "status": "renamed",
@@ -642,15 +625,15 @@ def test_successfully_repaired_pure_rename_replays_the_new_map():
         files.pop("ydb/docs/en/core/a.md")
         files["ydb/docs/en/core/old.md"] = b"# Translated\n"
     result = services.translate()
-    assert result.verdict is Verdict.RED and result.repair_applied
+    assert result.verdict is Verdict.RED and not result.repair_applied
     checkpoint = services.checkpoint()
-    assert services.files["ydb/docs/en/core/a.md"] == b"# Corrected\n"
+    assert services.snapshots[services.branch_head]["ydb/docs/en/core/a.md"].startswith(b"# Translated\n")
     content = RuntimeContent(RuntimeSource(ENV, GitHubBackend(services.github)), None, ENV)
     replay = replay_continue(content, checkpoint)
     rebuilt = content.assemble_documents(
         replay.plans, replay.accepted_documents, replay.accepted_maps
     )
-    assert unpack(rebuilt.content)["ydb/docs/en/core/a.md"] == b"# Corrected\n"
+    assert unpack(rebuilt.content)["ydb/docs/en/core/a.md"] == b"# Translated\n"
 
 
 @pytest.mark.parametrize("mode", ["translate", "verify"])
@@ -720,8 +703,6 @@ def test_already_mirrored_target_reports_translation_not_required_green():
     [
         "direction",
         "translate",
-        "critic",
-        "arbiter",
         "attempt",
         "validation",
         "publish",
@@ -739,8 +720,6 @@ def test_infrastructure_failure_does_not_leave_open_checkpoint(failure):
         services.translate()
     assert not any(row["status"] == "open" for row in services.rows.values())
     assert services.audit[-1]["status"] == "failed"
-    if failure == "repair":
-        assert services.roles[-1] == "critic"
 
 
 def test_lost_terminal_ack_and_failed_close_cannot_be_resumed():
