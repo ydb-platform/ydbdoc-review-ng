@@ -193,3 +193,21 @@ def test_retry_repairs_invalid_patch_and_preserves_unicode_outside_changes():
         invoke=invoke,
     )
     assert result == target.replace(b"Old.", b"New.")
+
+
+def test_partial_link_check_does_not_require_unchanged_source_links_in_target():
+    from ydbdoc_review_ng.links import (
+        LinkDestinationResolver,
+        partial_link_destinations_are_localized,
+    )
+
+    before = b"[Historical](https://ydb.tech/docs/en/old)\n\nSee [option](old.md).\n"
+    after = before.replace(b"(old.md)", b"(new.md)")
+    target = b"# Localized guide\n\nSee [option](old.md).\n"
+    candidate = target.replace(b"(old.md)", b"(new.md)")
+    resolver = LinkDestinationResolver("en", "ru", None)
+
+    assert partial_link_destinations_are_localized(before, after, target, candidate, resolver)
+    assert not partial_link_destinations_are_localized(
+        before, after, target, candidate.replace(b"new.md", b"unrelated.md"), resolver
+    )

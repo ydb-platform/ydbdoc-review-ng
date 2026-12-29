@@ -24,6 +24,7 @@ from ydbdoc_review_ng.models.types import FrozenJson, ModelCallResult, ModelRequ
 from ydbdoc_review_ng.parser.yfm import yfm_include_target
 from ydbdoc_review_ng.ports import SnapshotReader
 from ydbdoc_review_ng.trace import write_trace
+from ydbdoc_review_ng.translation.gates import include_targets
 
 # Effective context reported by the deployed endpoint in audited HTTP 400s.
 # Token estimates below are conservative UTF-8 upper bounds, not a tokenizer.
@@ -68,7 +69,15 @@ in an existing source page does not require creating a long-missing counterpart 
 or section. If complete counterpart evidence confirms that the corrected link's
 passage is absent, ignore that pre-existing drift and return no_translation for that
 link-only delta. This does not apply to new pages or added substantive content.
-New pages provide complete content within the request bound.
+New pages provide complete content within the request bound. If both locales add
+the page, look for a concrete missing or contradictory technical claim before
+choosing a direction. The same instruction in different wording or a different
+sentence order is no_translation. Preserve authored bilingual text.
+included_current lists text already shown by the page through YFM includes.
+Compare it as part of the current article, including a list item corresponding
+to a translated table row for the same option. An include reached through the
+matching public page can be the counterpart even if its file name differs.
+If the changed claim is already present there, return no_translation.
 Only focused_delta_locales can be translation sources: ru_to_en requires a shown RU
 change missing from current EN; en_to_ru requires a shown EN change missing from
 current RU. Counterpart current text is evidence, never a new source delta. If the
@@ -182,6 +191,64 @@ def _include_pairs(
     return {
         key: options[0] for key, options in matches.items() if key not in ambiguous
     }, ambiguous
+
+
+def _local_include(path: RepoPath, href: str, root: RepoPath) -> RepoPath | None:
+    if href.startswith("/") or ":" in href or not href.endswith(".md"):
+        return None
+    target = posixpath.normpath(posixpath.join(posixpath.dirname(path.value), href))
+    return RepoPath(target) if target.startswith(root.value + "/") else None
+
+
+def _included_context(
+    pair: LocalePairInventory | _IncludePair,
+    reader: SnapshotReader,
+    snapshot: SnapshotRef,
+    changed: dict[RepoPath, bytes],
+    roots: tuple[RepoPath, RepoPath],
+) -> dict[str, list[dict[str, str]]]:
+    context: dict[str, list[dict[str, str]]] = {"ru": [], "en": []}
+    for side, other, root, other_root in (
+        (pair.ru, pair.en, roots[0], roots[1]),
+        (pair.en, pair.ru, roots[1], roots[0]),
+    ):
+        paths = context[side.locale.value]
+        initial_path, initial = side.path, side.content
+        if initial is None and other.exists:
+            parent, name = posixpath.split(other.key.relative_path.value)
+            if posixpath.basename(parent) == "_includes":
+                stem, extension = posixpath.splitext(name)
+                parts = stem.split("_")
+                basenames = (name, stem.replace("_", "-") + extension)
+                if len(parts) == 2:
+                    basenames += ("-".join(reversed(parts)) + extension,)
+                for basename in dict.fromkeys(basenames):
+                    rel = posixpath.join(posixpath.dirname(parent), basename)
+                    source_page = RepoPath(posixpath.join(other_root.value, rel))
+                    wrapper = reader.read_bytes(snapshot, source_page)
+                    href = yfm_include_target(wrapper.strip(b"\r\n")) if wrapper else None
+                    if href is None or _local_include(source_page, href.decode(), other_root) != other.path:
+                        continue
+                    target_page = RepoPath(posixpath.join(root.value, rel))
+                    wrapper = reader.read_bytes(snapshot, target_page)
+                    href = yfm_include_target(wrapper.strip(b"\r\n")) if wrapper else None
+                    alias = _local_include(target_page, href.decode(), root) if href else None
+                    if alias is None or alias == side.path:
+                        continue
+                    initial = reader.read_bytes(snapshot, alias)
+                    if initial is not None:
+                        initial_path = alias
+                        paths.append({"path": alias.value, "text": initial.decode()})
+                        break
+        if initial is None:
+            continue
+        # Include only changed input files as context. Do not copy their delta
+        # into the including page or make it a translation source.
+        for href in include_targets(initial.decode()):
+            included = _local_include(initial_path, href, root)
+            if included is not None and included in changed:
+                paths.append({"path": included.value, "text": changed[included].decode()})
+    return context
 
 
 @dataclass(frozen=True)
@@ -363,6 +430,7 @@ def _pair_request(
     whole_articles: bool = False,
     request_budget: Callable[[ModelRequest], ContextBudget] = _default_request_budget,
     focus: frozenset[tuple[str, int]] | None = None,
+    included: dict[str, list[dict[str, str]]] | None = None,
 ) -> ModelRequest:
     """Build one bounded request without truncating any selected Markdown block."""
     sides = {"ru": pair.ru, "en": pair.en}
@@ -488,6 +556,7 @@ def _pair_request(
             # No duplicated after blocks in the counterpart context.
             "current_blocks": [] if whole_articles else _wire(new_blocks, selected - new_indices),
             "current_text": new_text if whole_articles else None,
+            "included_current": included[locale] if included else [],
         }
     prompt = (
         PROMPT
@@ -549,19 +618,20 @@ def pair_request(
     expanded: bool = False,
     request_budget: Callable[[ModelRequest], ContextBudget] = _default_request_budget,
     focus: frozenset[tuple[str, int]] | None = None,
+    included: dict[str, list[dict[str, str]]] | None = None,
 ) -> ModelRequest:
     """Use whole articles on retry, falling back to whole matched sections locally."""
     if expanded:
         try:
             return _pair_request(
                 files, pair, before, after, model, operator_context,
-                expanded=True, whole_articles=True, request_budget=request_budget, focus=focus,
+                expanded=True, whole_articles=True, request_budget=request_budget, focus=focus, included=included,
             )
         except ContextBoundExceeded:
             pass
     return _pair_request(
         files, pair, before, after, model, operator_context,
-        expanded=expanded, request_budget=request_budget, focus=focus,
+        expanded=expanded, request_budget=request_budget, focus=focus, included=included,
     )
 
 def parse_pair_response(text: str, key: str) -> PairDecision:
@@ -605,6 +675,12 @@ def classify_pairs(
     )
     decisions: list[PairDecision] = []
     seen: set[PairKey] = set()
+    changed = {
+        file.change.new_path: file.after
+        for file in files
+        if file.change.new_path is not None and file.after is not None
+        and file.change.new_path.value.endswith(".md")
+    }
     for index, canonical in enumerate(pairs, 1):
         if canonical.key in ambiguous:
             decisions.append(PairDecision(
@@ -619,6 +695,21 @@ def classify_pairs(
             seen.add(alias.key)
         pair: LocalePairInventory | _IncludePair = alias if alias is not None else canonical
         key = pair.key.relative_path.value
+        included = None
+        if include_reader is not None:
+            try:
+                included = _included_context(
+                    pair, include_reader, after, changed,
+                    (canonical.roots.ru, canonical.roots.en),
+                )
+            except UnicodeDecodeError:
+                # Evidence is optional; the ordinary pair parser handles invalid text.
+                pass
+        both_added = (
+            len(canonical.changes) == 2
+            and all(item.kind is ChangedFileKind.ADDED for item in canonical.changes)
+            and pair.en.exists and pair.ru.exists
+        )
         units: list[tuple[str, int]] = []
         for locale, side in (("ru", pair.ru), ("en", pair.en)):
             item = next(
@@ -653,6 +744,7 @@ def classify_pairs(
                         expanded=expanded,
                         request_budget=request_budget,
                         focus=focus,
+                        included=included,
                     )
                 except CounterpartSectionMissing as error:
                     decision = PairDecision(key, "need_context", str(error))
@@ -708,6 +800,12 @@ def classify_pairs(
                         "Invalid or failed pair classification response; operator review required",
                     )
                     continue
+                if (
+                    attempt == 1 and both_added
+                    and decision.action in {"ru_to_en", "en_to_ru"}
+                ):
+                    expanded = True
+                    continue
                 if decision.action != "need_context":
                     break
                 expanded = True
@@ -748,6 +846,12 @@ def classify_pairs(
                     action = "ru_to_en" if locale == "ru" else "en_to_ru"
                     reason = "Changed code must be synchronized from source. " + reason
                     break
+        if included and (
+            (action == "en_to_ru" and not pair.ru.exists and included["ru"])
+            or (action == "ru_to_en" and not pair.en.exists and included["en"])
+        ):
+            action = "conflict"
+            reason = "The public page has a counterpart at a different include path. " + reason
         if alias is not None:
             if action != "no_translation":
                 action = "conflict"

@@ -65,6 +65,7 @@ from ydbdoc_review_ng.links import (
     markdown_link_destinations,
     markdown_link_destinations_are_localized,
     paired_target_anchor,
+    partial_link_destinations_are_localized,
 )
 from ydbdoc_review_ng.locales import (
     ChangedFileKind,
@@ -2889,6 +2890,7 @@ class RuntimeContent:
                     draft,
                     source_locale=entry.pair.source_locale.value,
                     target_path=entry.pair.target_path.value,
+                    previous_target=target_reference_bytes,
                 )
                 if not failures:
                     write_trace(
@@ -2901,7 +2903,7 @@ class RuntimeContent:
                         attempt=attempt,
                     )
                     return draft
-                note = ",".join(item.code for item in failures)
+                note = "; ".join(f"{item.code}: {item.detail}" for item in failures)
                 previous = body
                 write_trace(
                     "translation",
@@ -2909,7 +2911,7 @@ class RuntimeContent:
                     "retry" if attempt == 1 else "fail",
                     article=entry.pair.target_path.value,
                     stage="thin_translate",
-                    code=note.split(",", 1)[0],
+                    code=failures[0].code,
                     attempt=attempt,
                 )
             raise InvalidTranslationResponse("translation_publication_gates_failed")
@@ -2948,6 +2950,9 @@ class RuntimeContent:
                     target_path=entry.pair.target_path,
                     model=self.model,
                     invoke=self.models.invoke,
+                    validate_links=lambda candidate: partial_link_destinations_are_localized(
+                        source_before, source_after, target_reference_bytes, candidate, link_resolver
+                    ),
                 )
             except PartialUpdateError as error:
                 write_trace(
@@ -2993,9 +2998,14 @@ class RuntimeContent:
             candidate = thin_translate_document()
         if candidate != target_reference_bytes:
             candidate = normalize_heading_spacing(candidate)
-        if not markdown_link_destinations_are_localized(
+        if surgical_candidate is None and not markdown_link_destinations_are_localized(
             document.source, candidate, link_resolver
         ):
+            write_trace(
+                "translation", "document_assembly", "fail",
+                article=entry.pair.target_path.value,
+                stage="translated_links", code="translation_link_invalid",
+            )
             raise InvalidTranslationResponse("translation_link_invalid")
         try:
             candidate_plan = build_markdown_plan(

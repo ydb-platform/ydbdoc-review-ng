@@ -573,3 +573,68 @@ def test_rename_out_of_locale_is_not_an_external_only_noop():
     except WorkflowError:
         pass  # The planner may reject a cross-locale move after classification.
     assert len(services.requests) == 1
+
+
+def test_classifier_sees_changed_ru_include_through_public_page_wrappers():
+    root = "ydb/docs/{locale}/core/reference/ydb-cli/export-import"
+    ru, en = (root.format(locale=locale) for locale in ("ru", "en"))
+    shared = f"{ru}/_includes/import-additional-params.md"
+    en_s3 = f"{en}/_includes/s3_import.md"
+    ru_s3 = f"{ru}/_includes/import-s3.md"
+    en_nfs, ru_nfs = f"{en}/import-nfs.md", f"{ru}/import-nfs.md"
+    rows = [{"filename": p, "status": "modified"} for p in (shared, en_s3, en_nfs)]
+    services = ClassifierServices(rows, [answer(rows)] * 3)
+    ru_row = "- `--skip-checksum-validation`: Проверка сумм таблиц и файлов.\n".encode()
+    en_row = b"| `--skip-checksum-validation` | Skip table and file checksums. |\n"
+    include = b"{% include [options](import-additional-params.md) %}\n"
+    files = {
+        f"{en}/import-s3.md": b"{% include [s3](_includes/s3_import.md) %}\n",
+        f"{ru}/import-s3.md": b"{% include [s3](_includes/import-s3.md) %}\n",
+        ru_s3: include,
+        ru_nfs: b"{% include [options](_includes/import-additional-params.md) %}\n",
+        shared: ru_row,
+        en_s3: en_row,
+        en_nfs: en_row,
+    }
+    services.before.update(files)
+    services.after.update(files)
+    for filename in (shared, en_s3, en_nfs):
+        services.before[filename] = b"Old option description.\n"
+
+    runtime(services).doc_translate(
+        TranslateWorkflowInput(42, GitSha(services.source), Decimal(10))
+    )
+
+    evidence = [
+        json.loads(request_prompt(json.loads(call.body)).split("\nPair evidence: ", 1)[1])
+        for call in services.requests
+    ]
+    for filename in (en_s3, en_nfs):
+        pair = next(item for item in evidence if item["en"]["path"] == filename)
+        assert any(
+            item["path"] == shared and item["text"] == ru_row.decode()
+            for item in pair["ru"]["included_current"]
+        )
+    assert not services.pr_exists
+
+
+def test_classifier_rechecks_both_authored_new_locales_before_rewriting_one():
+    rows = [{"filename": p, "status": "added"} for p in (PAGE, TARGET)]
+    services = ClassifierServices(rows, [
+        json.dumps({"key": "page.md", "translation_action": "ru_to_en",
+                    "reason": "The example instruction seems missing in EN"}),
+        answer(rows),
+    ])
+    del services.before[PAGE], services.before[TARGET]
+    services.after[PAGE] = "# Клиент\n\nВ примерах замените клиент.\n".encode()
+    services.after[TARGET] = b"# Client\n\nSubstitute the client in examples.\n"
+
+    runtime(services).doc_translate(
+        TranslateWorkflowInput(42, GitSha(services.source), Decimal(10))
+    )
+
+    assert len(services.requests) == 2
+    second = json.loads(request_prompt(json.loads(services.requests[1].body))
+                        .split("\nPair evidence: ", 1)[1])
+    assert second["context"] == "expanded_articles"
+    assert not services.pr_exists

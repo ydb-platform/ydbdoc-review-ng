@@ -180,6 +180,7 @@ def translate_partial(
     target_path: RepoPath,
     model: str,
     invoke: Callable[[ModelRequest], ModelCallResult],
+    validate_links: Callable[[bytes], bool] | None = None,
 ) -> bytes:
     """Retry one invalid response, never fall back to append/noop or full rewriting."""
     from ydbdoc_review_ng.translation.protected_delta import ProtectedDelta, code_only_delta
@@ -304,6 +305,8 @@ def translate_partial(
             )
             if failures:
                 raise PartialUpdateError(failures[0].code)
+            if validate_links is not None and not validate_links(candidate):
+                raise PartialUpdateError("translation_link_invalid")
             return candidate
         except PartialUpdateError as error:
             problem = str(error)

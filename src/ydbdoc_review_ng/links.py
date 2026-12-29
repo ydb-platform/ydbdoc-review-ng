@@ -429,3 +429,33 @@ def markdown_link_destinations_are_localized(
         value for pair in changed_pairs for value in pair
     }
     return all(target_values[value] == expected_values[value] for value in protected_values)
+
+
+
+def partial_link_destinations_are_localized(
+    source_before: bytes,
+    source_after: bytes,
+    target_before: bytes,
+    target_after: bytes,
+    resolver: LinkDestinationResolver,
+    /,
+) -> bool:
+    """Check links edited by the patch without imposing historic source links."""
+    old_source = Counter(markdown_link_destinations(source_before))
+    new_source = Counter(markdown_link_destinations(source_after))
+    old_target = Counter(markdown_link_destinations(target_before))
+    new_target = Counter(markdown_link_destinations(target_after))
+    added = {
+        resolver(value)
+        for value in new_source - old_source
+        if resolver.allows(value, resolver(value))
+    }
+    removed = {
+        localized
+        for value in old_source - new_source
+        for localized in (value, resolver(value))
+    }
+    return (
+        (new_target - old_target).keys() <= added
+        and (old_target - new_target).keys() <= removed
+    )

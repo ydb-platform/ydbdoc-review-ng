@@ -2330,3 +2330,20 @@ def test_thin_translation_separates_adjacent_headings_without_model_retry():
     )
     assert result.translated_markdown == draft.replace('\n### ', '\n\n### ')
     assert len(models.calls) == 1
+
+
+def test_thin_translation_retries_if_existing_target_anchor_disappears():
+    document = document_for(
+        b"# Auth\n\n## Force {#force}\n\nPrint the token.\n",
+        source_locale=Locale.EN,
+        target=b"# Token\n\n## Scripts {#in-scripts}\n\nOld guidance.\n",
+    )
+    first = "# Токен\n\n## Без запроса {#force}\n\nВывести токен.\n"
+    second = first + "\n## Использование в скриптах {#in-scripts}\n\nИспользуйте `--force`.\n"
+    models = ScriptedModels([first, second])
+
+    _, translated = content_with(models)._translate_document(document)
+
+    assert translated.translated_markdown == second
+    assert "in-scripts" in models.calls[1].prompt
+    assert "removed_target_anchor" in models.calls[1].prompt

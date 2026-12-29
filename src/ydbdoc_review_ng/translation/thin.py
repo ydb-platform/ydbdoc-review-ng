@@ -46,7 +46,10 @@ def build_thin_translate_prompt(
     if existing_target:
         parts.append(
             "An older target file exists. Prefer updating it to match the source "
-            "meaning and structure; do not leave source-locale prose in the result."
+            "meaning and structure; do not leave source-locale prose in the result. "
+            "Preserve every explicit anchor from the old target. If its section moves "
+            "or merges, place the old anchor next to the corresponding new content. "
+            "Keep navigational anchors even if the source lacks them."
         )
         parts.append("=== OLD TARGET (reference) ===")
         parts.append(existing_target)
