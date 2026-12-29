@@ -82,7 +82,11 @@ def reconcile_later_option_edits(
         old_line = lines[target_row.line]
         body = old_line.rstrip("\r\n")
         ending = old_line[len(body):]
-        lines[target_row.line] = f"| {source_row.syntax} | {description} |{ending}"
+        leading = "| " if body.startswith("|") else ""
+        trailing = " |" if body.endswith("|") else ""
+        lines[target_row.line] = (
+            f"{leading}{source_row.syntax} | {description}{trailing}{ending}"
+        )
     return "".join(lines).encode()
 
 

@@ -2405,7 +2405,8 @@ def test_thin_translation_reconciles_source_rule_and_later_option_detail(monkeyp
         "Параметр не ограничивает вход по коду устройства."
     )
     document = document_for(source.encode(), source_locale=Locale.EN, target=current.encode())
-    models = ScriptedModels([draft, merged])
+    copied_prose = source_rule + " Параметр не ограничивает вход по коду устройства."
+    models = ScriptedModels([draft, copied_prose, merged])
     content = content_with(models)
     monkeypatch.setattr(content, "_target_at_source_merge", lambda _document: prior.encode())
 
@@ -2416,3 +2417,4 @@ def test_thin_translation_reconciles_source_rule_and_later_option_detail(monkeyp
     )
     assert source_rule in models.calls[1].prompt
     assert "Параметр не ограничивает вход по коду устройства." in models.calls[1].prompt
+    assert "copied source-language prose" in models.calls[2].prompt

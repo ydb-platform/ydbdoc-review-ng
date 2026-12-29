@@ -2901,30 +2901,48 @@ class RuntimeContent:
                 existing = existing_bytes.decode("utf-8")
             def reconcile_option(syntax: str, source_rule: str, target_detail: str) -> str:
                 target_locale = entry.pair.target_locale.value
-                with traced(
-                    "translation", "reconcile_option", article=entry.pair.target_path.value
-                ):
-                    result = self.models.invoke(ModelRequest(
-                        ModelRole.TRANSLATE,
-                        self.model,
-                        f"Option: {syntax}\n"
-                        f"Authoritative source rule: {source_rule}\n"
-                        f"Later target details: {target_detail}",
-                        None,
-                        target_path=entry.pair.target_path,
-                        developer_prompt=(
-                            f"Write one Markdown table-cell description in locale {target_locale}. "
-                            "State the complete general source rule as its own sentence first. "
-                            "Then add the compatible details from the later target description, "
-                            "including any specific examples or exceptions. If details conflict "
-                            "with the source, prefer the later behavior only for the affected "
-                            "case. Preserve code spans and links. Return only the description, "
-                            "one line without table delimiters or wrapping backticks."
-                        ),
-                    ))
-                if not result.success or result.text is None:
-                    raise ValueError("translation_option_model_failed")
-                return result.text
+                language = "Russian" if target_locale == "ru" else "English"
+                instructions = (
+                    f"Translate the source rule into {language}, then write one table-cell "
+                    f"description entirely in {language}. State the translated general rule "
+                    "as its own sentence first. Add compatible details from the later target "
+                    "description, including examples and exceptions. If details conflict "
+                    "with the source, prefer the later behavior only for the affected case. "
+                    "Preserve code spans and links. Return only the description as one line "
+                    "without table delimiters or wrapping backticks."
+                )
+                correction = ""
+                for attempt in (1, 2):
+                    with traced(
+                        "translation", "reconcile_option",
+                        article=entry.pair.target_path.value, attempt=attempt,
+                    ):
+                        result = self.models.invoke(ModelRequest(
+                            ModelRole.TRANSLATE,
+                            self.model,
+                            f"{instructions}\n{correction}\n\nOption: {syntax}\n"
+                            f"Source rule to translate: {source_rule}\n"
+                            f"Later target details: {target_detail}",
+                            None,
+                            target_path=entry.pair.target_path,
+                            developer_prompt=instructions,
+                        ))
+                    if not result.success or result.text is None:
+                        correction = f"Return the complete description in {language}."
+                        continue
+                    prose = re.sub(r"`[^`]*`", "", result.text)
+                    source_prose = re.sub(r"`[^`]*`", "", source_rule).strip(" .")
+                    if (
+                        (source_prose and source_prose.casefold() in prose.casefold())
+                        or (target_locale == "ru" and not re.search(r"[А-Яа-яЁё]", prose))
+                    ):
+                        correction = (
+                            f"The previous answer copied source-language prose. Rewrite it "
+                            f"in {language}, including the general source rule."
+                        )
+                        continue
+                    return result.text
+                raise ValueError("translation_option_model_failed")
 
             note: str | None = None
             previous: str | None = None
