@@ -15,8 +15,9 @@ Rules:
   links, and templates like {{ ydb-short-name }} / {{ ydb-ui-name }}.
 - Preserve every [[YDBDOC_OPAQUE_...]] token exactly once, in the same position.
   Python restores code and HTML from the source. Never expand or modify tokens.
-- Preserve code fences, shell commands, paths, identifiers, flags, and
-  JSON/YAML keys exactly.
+- Never emit a raw code fence or copy a code block from the old target. The
+  opaque tokens are the complete set of code blocks for the output. Preserve
+  inline commands, paths, identifiers, flags, and JSON/YAML keys exactly.
 - Translate prose to natural technical English (or Russian when the target
   locale is ru).
 - Never emit split-backtick underscore mangling such as `foo`_`bar`,
@@ -49,7 +50,10 @@ def build_thin_translate_prompt(
             "meaning and structure; do not leave source-locale prose in the result. "
             "Preserve every explicit anchor from the old target. If its section moves "
             "or merges, place the old anchor next to the corresponding new content. "
-            "Keep navigational anchors even if the source lacks them."
+            "Keep navigational anchors even if the source lacks them. If keeping an "
+            "anchor for a removed section, use a short target-language heading with "
+            "the original {#id} and a sentence pointing to the related guidance. "
+            "Do not restore examples or obsolete instructions from the old section."
         )
         parts.append("=== OLD TARGET (reference) ===")
         parts.append(existing_target)

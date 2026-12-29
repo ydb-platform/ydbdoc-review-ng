@@ -2336,7 +2336,7 @@ def test_thin_translation_retries_if_existing_target_anchor_disappears():
     document = document_for(
         b"# Auth\n\n## Force {#force}\n\nPrint the token.\n",
         source_locale=Locale.EN,
-        target=b"# Token\n\n## Scripts {#in-scripts}\n\nOld guidance.\n",
+        target=b"# Token\n\n## Scripts {#in-scripts}\n\n```bash\nobsolete-example\n```\n",
     )
     first = "# Токен\n\n## Без запроса {#force}\n\nВывести токен.\n"
     second = first + "\n## Использование в скриптах {#in-scripts}\n\nИспользуйте `--force`.\n"
@@ -2347,3 +2347,6 @@ def test_thin_translation_retries_if_existing_target_anchor_disappears():
     assert translated.translated_markdown == second
     assert "in-scripts" in models.calls[1].prompt
     assert "removed_target_anchor" in models.calls[1].prompt
+    assert "Do not restore examples" in models.calls[0].prompt
+    assert "Never emit a raw code fence" in models.calls[1].developer_prompt
+    assert "obsolete-example" not in translated.translated_markdown

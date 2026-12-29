@@ -2885,6 +2885,15 @@ class RuntimeContent:
                     draft = protected_payload.restore(body.encode("utf-8"))
                 except ValueError as error:
                     note, previous = str(error), body
+                    write_trace(
+                        "translation",
+                        "document_assembly",
+                        "retry" if attempt == 1 else "fail",
+                        article=entry.pair.target_path.value,
+                        stage="thin_protected_restore",
+                        code=note,
+                        attempt=attempt,
+                    )
                     continue
                 failures = check_publication_gates(
                     draft,
