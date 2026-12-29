@@ -2391,3 +2391,28 @@ def test_thin_translation_retries_when_unchanged_source_link_is_missing(monkeypa
     assert "translation_missing_source_link: connect.md" in models.calls[1].prompt
     with pytest.raises(runtime_content.QualityInputError, match="translation_missing_source_link"):
         content._require_localized_links(document, first.encode(), current)
+
+
+def test_thin_translation_reconciles_source_rule_and_later_option_detail(monkeypatch):
+    header = "| Option | Description |\n| --- | --- |\n"
+    source_rule = "The CLI accepts the option but does not pass it to the provider."
+    prior = "# Токен\n\n" + header + "| `--timeout` | Время ожидания. |\n"
+    current = prior.replace("Время ожидания.", "Параметр не ограничивает вход по коду устройства.")
+    source = "# Auth\n\n" + header + f"| `--timeout DURATION` | {source_rule} |\n"
+    draft = current.replace("`--timeout`", "`--timeout DURATION`")
+    merged = (
+        "CLI принимает параметр, но не передаёт его провайдеру. "
+        "Параметр не ограничивает вход по коду устройства."
+    )
+    document = document_for(source.encode(), source_locale=Locale.EN, target=current.encode())
+    models = ScriptedModels([draft, merged])
+    content = content_with(models)
+    monkeypatch.setattr(content, "_target_at_source_merge", lambda _document: prior.encode())
+
+    _, translated = content._translate_document(document)
+
+    assert translated.translated_markdown == draft.replace(
+        "Параметр не ограничивает вход по коду устройства.", merged
+    )
+    assert source_rule in models.calls[1].prompt
+    assert "Параметр не ограничивает вход по коду устройства." in models.calls[1].prompt

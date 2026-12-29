@@ -7,6 +7,85 @@ result may ship.
 
 from __future__ import annotations
 
+import re
+from collections import Counter
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from markdown_it import MarkdownIt
+
+_OPTION = re.compile(r"`(--[a-zA-Z0-9][a-zA-Z0-9-]*)(?:[ =][^`]+)?`")
+
+
+@dataclass(frozen=True)
+class _OptionRow:
+    line: int
+    syntax: str
+    description: str
+
+
+def _option_rows(markdown: str) -> dict[str, _OptionRow]:
+    """Find unambiguous two-column CLI rows keyed by their long option."""
+    tokens = MarkdownIt().enable("table").parse(markdown)
+    lines = markdown.splitlines()
+    candidates: list[tuple[str, _OptionRow]] = []
+    for index, token in enumerate(tokens):
+        if token.type != "tr_open" or token.map is None:
+            continue
+        line = token.map[0]
+        if not lines[line].startswith(("|", "`")):
+            continue
+        row = tokens[index + 1:index + 8]
+        if [item.type for item in row] != [
+            "td_open", "inline", "td_close", "td_open", "inline", "td_close", "tr_close"
+        ]:
+            continue
+        syntax, description = row[1].content, row[4].content
+        option = _OPTION.fullmatch(syntax)
+        if option:
+            candidates.append((option[1], _OptionRow(line, syntax, description)))
+    counts = Counter(key for key, _row in candidates)
+    return {key: row for key, row in candidates if counts[key] == 1}
+
+
+def reconcile_later_option_edits(
+    source: bytes,
+    target_at_merge: bytes,
+    current_target: bytes,
+    draft: bytes,
+    /,
+    *,
+    reconcile: Callable[[str, str, str], str],
+) -> bytes:
+    """Reconcile overlapping option descriptions without regenerating the page."""
+    source_rows = _option_rows(source.decode())
+    prior_rows = _option_rows(target_at_merge.decode())
+    current_rows = _option_rows(current_target.decode())
+    overlaps = {
+        option for option in source_rows.keys() & prior_rows.keys() & current_rows.keys()
+        if prior_rows[option].description != current_rows[option].description
+    }
+    if not overlaps:
+        return draft
+    draft_rows = _option_rows(draft.decode())
+    lines = draft.decode().splitlines(keepends=True)
+    for option in sorted(overlaps):
+        source_row = source_rows[option]
+        target_row = draft_rows.get(option)
+        if target_row is None:
+            raise ValueError("translation_missing_overlapping_option")
+        description = reconcile(
+            source_row.syntax, source_row.description, current_rows[option].description
+        ).strip()
+        if not description or len(description.splitlines()) != 1 or "|" in description:
+            raise ValueError("translation_invalid_option_description")
+        old_line = lines[target_row.line]
+        body = old_line.rstrip("\r\n")
+        ending = old_line[len(body):]
+        lines[target_row.line] = f"| {source_row.syntax} | {description} |{ending}"
+    return "".join(lines).encode()
+
+
 _THIN_SYSTEM = """You translate YDB Diplodoc/YFM documentation.
 Return ONLY the full translated Markdown file. No preamble, no explanation,
 no markdown fence wrapped around the entire file.

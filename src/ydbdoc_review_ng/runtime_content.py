@@ -160,6 +160,7 @@ from ydbdoc_review_ng.translation.surgical import (
 )
 from ydbdoc_review_ng.translation.thin import (
     build_thin_translate_prompt,
+    reconcile_later_option_edits,
     thin_developer_prompt,
     unwrap_thin_response,
 )
@@ -2898,6 +2899,33 @@ class RuntimeContent:
             else:
                 assert isinstance(existing_bytes, bytes)
                 existing = existing_bytes.decode("utf-8")
+            def reconcile_option(syntax: str, source_rule: str, target_detail: str) -> str:
+                target_locale = entry.pair.target_locale.value
+                with traced(
+                    "translation", "reconcile_option", article=entry.pair.target_path.value
+                ):
+                    result = self.models.invoke(ModelRequest(
+                        ModelRole.TRANSLATE,
+                        self.model,
+                        f"Option: {syntax}\n"
+                        f"Authoritative source rule: {source_rule}\n"
+                        f"Later target details: {target_detail}",
+                        None,
+                        target_path=entry.pair.target_path,
+                        developer_prompt=(
+                            f"Write one Markdown table-cell description in locale {target_locale}. "
+                            "State the complete general source rule as its own sentence first. "
+                            "Then add the compatible details from the later target description, "
+                            "including any specific examples or exceptions. If details conflict "
+                            "with the source, prefer the later behavior only for the affected "
+                            "case. Preserve code spans and links. Return only the description, "
+                            "one line without table delimiters or wrapping backticks."
+                        ),
+                    ))
+                if not result.success or result.text is None:
+                    raise ValueError("translation_option_model_failed")
+                return result.text
+
             note: str | None = None
             previous: str | None = None
             for attempt in (1, 2):
@@ -2982,6 +3010,22 @@ class RuntimeContent:
                     failures += (PublicationGateFailure(
                         "translation_removed_later_target_link", ", ".join(sorted(lost_links))
                     ),)
+                if not failures and later_patch and target_at_merge is not None:
+                    assert target_reference_bytes is not None
+                    try:
+                        draft = reconcile_later_option_edits(
+                            payload, target_at_merge, target_reference_bytes, draft,
+                            reconcile=reconcile_option,
+                        )
+                    except ValueError as error:
+                        failures += (PublicationGateFailure(str(error), "overlapping CLI option"),)
+                    else:
+                        missing = self._missing_full_translation_links(payload, draft) if require_source_links else ()
+                        missing += tuple(sorted(later_links.difference(markdown_link_destinations(draft))))
+                        if missing:
+                            failures += (PublicationGateFailure(
+                                "translation_option_removed_link", ", ".join(missing)
+                            ),)
                 if not failures:
                     write_trace(
                         "translation",
