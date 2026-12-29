@@ -2350,3 +2350,26 @@ def test_thin_translation_retries_if_existing_target_anchor_disappears():
     assert "Do not restore examples" in models.calls[0].prompt
     assert "Never emit a raw code fence" in models.calls[1].developer_prompt
     assert "obsolete-example" not in translated.translated_markdown
+
+
+def test_thin_translation_preserves_links_from_later_target_edits(monkeypatch):
+    prior = b"# Token\n\nPrint the token.\n"
+    current = prior + b"\nSee [device login](oidc.md#device).\n"
+    document = document_for(
+        b"# Auth\n\nGet a token for the selected provider.\n",
+        source_locale=Locale.EN,
+        target=current,
+    )
+    first = "# Токен\n\nПолучите токен выбранного провайдера.\n"
+    second = first + "\nСм. [вход с устройства](oidc.md#device).\n"
+    models = ScriptedModels([first, second])
+    content = content_with(models)
+    monkeypatch.setattr(content, "_target_at_source_merge", lambda _document: prior)
+
+    _, translated = content._translate_document(document)
+
+    assert translated.translated_markdown == second
+    assert "+See [device login](oidc.md#device)." in models.calls[0].prompt
+    assert "translation_removed_later_target_link" in models.calls[1].prompt
+    with pytest.raises(runtime_content.QualityInputError, match="translation_removed_later_target_link"):
+        content._require_localized_links(document, first.encode(), current)

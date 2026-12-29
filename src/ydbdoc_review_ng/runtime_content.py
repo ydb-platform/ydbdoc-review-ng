@@ -10,6 +10,7 @@ import urllib.parse
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from difflib import unified_diff
 from typing import TYPE_CHECKING, cast
 
 import yaml
@@ -100,7 +101,7 @@ from ydbdoc_review_ng.quality import (
 from ydbdoc_review_ng.quality.delta_scope import PairDeltaScope, build_pair_delta_scope
 from ydbdoc_review_ng.quality.repair import _derive_target_translations
 from ydbdoc_review_ng.reporting import ProbableDuplicate, report_classification
-from ydbdoc_review_ng.repository import ResolvedRepositorySnapshots
+from ydbdoc_review_ng.repository import PullRequestState, ResolvedRepositorySnapshots
 from ydbdoc_review_ng.runtime_assets import missing_assets
 from ydbdoc_review_ng.runtime_github import RuntimeBoundaryError
 from ydbdoc_review_ng.runtime_metadata import MetadataProducer, read_redirects
@@ -151,7 +152,7 @@ from ydbdoc_review_ng.translation.document import (
     verify_document_candidate_with_links,
 )
 from ydbdoc_review_ng.translation.formatting import normalize_heading_spacing
-from ydbdoc_review_ng.translation.gates import check_publication_gates
+from ydbdoc_review_ng.translation.gates import PublicationGateFailure, check_publication_gates
 from ydbdoc_review_ng.translation.language import validate_translated_prose
 from ydbdoc_review_ng.translation.surgical import (
     SurgicalMode,
@@ -1194,6 +1195,38 @@ class RuntimeContent:
             invalid_sources=frozenset(invalid_sources),
         )
 
+    def _target_at_source_merge(self, document: Document) -> bytes | None:
+        snapshots = getattr(self.source, "snapshots", None)
+        if (
+            snapshots is None
+            or snapshots.state is not PullRequestState.MERGED
+            or snapshots.pr_snapshot == snapshots.target_snapshot
+            or document.entry.target_content is None
+        ):
+            return None
+        return _read_source_snapshot(
+            self.source, "source_change_snapshot", document.entry.pair.target_path
+        )
+
+    @staticmethod
+    def _later_target_patch(before: bytes | None, current: bytes | None) -> str:
+        if before is None or current is None or before == current:
+            return ""
+        return "\n".join(unified_diff(
+            before.decode("utf-8").splitlines(),
+            current.decode("utf-8").splitlines(),
+            fromfile="target at source merge",
+            tofile="current target",
+            n=0,
+            lineterm="",
+        ))
+
+    @staticmethod
+    def _later_target_links(before: bytes | None, current: bytes | None) -> set[str]:
+        if before is None or current is None or before == current:
+            return set()
+        return set(markdown_link_destinations(current)) - set(markdown_link_destinations(before))
+
     def _require_localized_links(
         self,
         document: Document,
@@ -1207,6 +1240,11 @@ class RuntimeContent:
             self._link_resolver(document, target_reference, metadata_input=True),
         ):
             raise QualityInputError("translation_link_invalid")
+        later_links = self._later_target_links(
+            self._target_at_source_merge(document), document.entry.target_content
+        )
+        if later_links.difference(markdown_link_destinations(target)):
+            raise QualityInputError("translation_removed_later_target_link")
 
     def _require_in_flight_target_anchors(
         self, files: Mapping[str, bytes | None], /
@@ -2830,6 +2868,9 @@ class RuntimeContent:
             from ydbdoc_review_ng.translation.protected_delta import ProtectedDelta
             protected_payload = ProtectedDelta(payload, payload, payload)
             source_text = protected_payload.masked_target.decode("utf-8")
+            target_at_merge = self._target_at_source_merge(document)
+            later_links = self._later_target_links(target_at_merge, target_reference_bytes)
+            later_patch = self._later_target_patch(target_at_merge, target_reference_bytes)
             if existing_bytes is ...:
                 existing = (
                     None
@@ -2851,6 +2892,15 @@ class RuntimeContent:
                     target_locale=entry.pair.target_locale.value,
                     existing_target=existing,
                 )
+                if later_patch:
+                    prompt += (
+                        "\n\nThe current target contains these edits made after the source PR "
+                        "merged. Integrate the source PR while preserving the later edits, "
+                        "including their technical details and link destinations, even when "
+                        "the source does not mention them. Reconcile overlapping edits. "
+                        "Use code blocks only from the source's opaque tokens.\n"
+                        f"{later_patch}"
+                    )
                 if note is not None and previous is not None:
                     prompt += (
                         "\n\nPrevious response failed publication gates "
@@ -2901,6 +2951,11 @@ class RuntimeContent:
                     target_path=entry.pair.target_path.value,
                     previous_target=target_reference_bytes,
                 )
+                lost_links = later_links.difference(markdown_link_destinations(draft))
+                if lost_links:
+                    failures += (PublicationGateFailure(
+                        "translation_removed_later_target_link", ", ".join(sorted(lost_links))
+                    ),)
                 if not failures:
                     write_trace(
                         "translation",
@@ -3654,6 +3709,25 @@ class RuntimeContent:
             )
             if reference is not None:
                 presentation_reference_files[path] = reference
+        review_context = _operator_context_with_echo(
+            self.review_operator_context, self._source_echo_diagnostics
+        )
+        later_edits = []
+        for document in self.documents:
+            patch = self._later_target_patch(
+                self._target_at_source_merge(document), document.entry.target_content
+            )
+            if patch:
+                later_edits.append(f"{document.entry.pair.target_path.value}\n{patch}")
+        if later_edits:
+            review_context = "\n\n".join(filter(None, (
+                review_context,
+                (
+                    "Preserve and verify these target-language edits made after the source PR "
+                    "merged. They remain authoritative even when absent from the source article."
+                ),
+                "\n\n".join(later_edits),
+            )))
         corrected, final = review_pr(
             self.models,
             critic_model=self.critic_model,
@@ -3663,9 +3737,7 @@ class RuntimeContent:
             translated_files=translated_files,
             glossary_files=glossary_files,
             validate_files=validate_files,
-            operator_context=_operator_context_with_echo(
-                self.review_operator_context, self._source_echo_diagnostics
-            ),
+            operator_context=review_context,
             before_model_call=check_head if snapshot.mode is Mode.DOC_CONTINUE else None,
             on_successful_critic_chunk=publish_critic_chunk,
             toc_snapshots=toc_snapshots,
