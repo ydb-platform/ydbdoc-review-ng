@@ -163,16 +163,16 @@ def format_delta_brief(scopes: Sequence[PairDeltaScope]) -> str:
         return ""
     blocks = [
         "Work like a chat editor reviewing one documentation PR.",
-        "Judge ONLY the source PR delta and regressions vs previous EN.",
+        "Judge ONLY the source PR delta and regressions against the previous target locale.",
         "Do NOT audit historical sections outside the delta.",
         (
             "Do NOT invent style findings (periods, articles, old issue numbers) "
-            "outside touched EN lines."
+            "outside touched target lines."
         ),
         "Critic: if the delta is already in the draft, finish without patches.",
         (
             "Arbiter: verify every source delta. Report missing/wrong translations "
-            "and damage to previous EN. Do not assume GREEN before checking."
+            "and damage to the previous target. Do not assume GREEN before checking."
         ),
     ]
     for scope in scopes:
@@ -180,12 +180,12 @@ def format_delta_brief(scopes: Sequence[PairDeltaScope]) -> str:
             f"\nCHANGE CLASS: {scope.change_class}\n"
             f"Source: {scope.source_path}\n"
             f"Target: {scope.target_path}\n"
-            f"Touched EN line numbers (1-based): {list(scope.touched_lines)}"
+            f"Touched target line numbers (1-based): {list(scope.touched_lines)}"
         )
         if scope.items:
-            blocks.append("Source delta (RU before → RU after):")
+            blocks.append("Source delta (before → after):")
             for index, (before, after) in enumerate(scope.items, start=1):
-                blocks.append(f"\n### delta {index}\nRU before:\n{before}\n\nRU after:\n{after}")
+                blocks.append(f"\n### delta {index}\nSource before:\n{before}\n\nSource after:\n{after}")
     return "\n".join(blocks)
 
 

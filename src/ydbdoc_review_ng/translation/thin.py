@@ -46,8 +46,9 @@ def build_thin_translate_prompt(
     ]
     if existing_target:
         parts.append(
-            "An older target file exists. Prefer updating it to match the source "
-            "meaning and structure; do not leave source-locale prose in the result. "
+            "Use the source for every technical statement and link. The existing target "
+            "provides established phrasing and anchors. It must not replace a source "
+            "statement or narrow a general rule to one example or provider. "
             "Preserve every explicit anchor from the old target. If its section moves "
             "or merges, place the old anchor next to the corresponding new content. "
             "Keep navigational anchors even if the source lacks them. If keeping an "

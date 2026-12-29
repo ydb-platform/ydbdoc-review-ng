@@ -5,6 +5,12 @@ together with the authoritative source files, optional presentation-reference
 (previous target), glossary, TOC snapshots, and binary manifest.
 
 GREEN requires verified coverage of every source PR change and absence of regressions.
+For a newly added source file, check the entire file even when the target already
+exists. Compare introductions and option-table rows individually. A matching flag
+or example is insufficient: check the behavior, scope, qualifiers, and exceptions.
+When later target-locale edits add a specific case, keep that case and verify the
+general source rule is still present. Anchor an omission to the existing paragraph,
+heading, or option row where the missing information belongs.
 Explicitly check corrected examples/output, code-only changes, preserved target anchors,
 locale-specific links, and unrelated additions. Uncertainty about a required change is
 not evidence of completeness. Emit a finding only when a concrete,
@@ -38,8 +44,9 @@ Hard rules (never violate):
 7. searchable_snippet must occur exactly once in the final target file. If you
    cannot cite such a snippet, omit the finding.
 8. Every expected_correction must describe a real change. Never “replace X with X”.
-9. Judge only the source PR delta and regressions vs previous EN. Historical
-   sections outside operator-context touched EN lines are not findings. Unique
+9. Judge the source PR delta and regressions against the previous target locale.
+   Historical sections outside the delta are out of scope. An unchanged target
+   line can still omit a new source change. Unique
    dest / URL-only PRs: GREEN if the new dests are already in the final target.
 
 Findings go to the public report. Fields: target_path, searchable_snippet

@@ -1227,6 +1227,20 @@ class RuntimeContent:
             return set()
         return set(markdown_link_destinations(current)) - set(markdown_link_destinations(before))
 
+    def _source_page_added(self, document: Document) -> bool:
+        if self.plans is None:
+            return False
+        return any(
+            change.path == document.entry.pair.source_path and change.status == "added"
+            for change in getattr(self.plans.preparation.inventory, "files", ())
+        )
+
+    @staticmethod
+    def _missing_full_translation_links(localized_source: bytes, target: bytes) -> tuple[str, ...]:
+        required = Counter(markdown_link_destinations(localized_source))
+        present = Counter(markdown_link_destinations(target))
+        return tuple(sorted(required - present))
+
     def _require_localized_links(
         self,
         document: Document,
@@ -1234,12 +1248,13 @@ class RuntimeContent:
         target_reference: bytes | None,
         /,
     ) -> None:
-        if not markdown_link_destinations_are_localized(
-            document.source,
-            target,
-            self._link_resolver(document, target_reference, metadata_input=True),
-        ):
+        resolver = self._link_resolver(document, target_reference, metadata_input=True)
+        if not markdown_link_destinations_are_localized(document.source, target, resolver):
             raise QualityInputError("translation_link_invalid")
+        if self._source_page_added(document):
+            localized_source = localize_markdown_link_destinations(document.source, resolver)
+            if self._missing_full_translation_links(localized_source, target):
+                raise QualityInputError("translation_missing_source_link")
         later_links = self._later_target_links(
             self._target_at_source_merge(document), document.entry.target_content
         )
@@ -2868,6 +2883,7 @@ class RuntimeContent:
             from ydbdoc_review_ng.translation.protected_delta import ProtectedDelta
             protected_payload = ProtectedDelta(payload, payload, payload)
             source_text = protected_payload.masked_target.decode("utf-8")
+            require_source_links = self._source_page_added(document)
             target_at_merge = self._target_at_source_merge(document)
             later_links = self._later_target_links(target_at_merge, target_reference_bytes)
             later_patch = self._later_target_patch(target_at_merge, target_reference_bytes)
@@ -2895,9 +2911,11 @@ class RuntimeContent:
                 if later_patch:
                     prompt += (
                         "\n\nThe current target contains these edits made after the source PR "
-                        "merged. Integrate the source PR while preserving the later edits, "
-                        "including their technical details and link destinations, even when "
-                        "the source does not mention them. Reconcile overlapping edits. "
+                        "merged. Preserve their technical details and links. For overlaps, "
+                        "merge the facts from both versions in the same paragraph or table row. "
+                        "A later target-specific case does not replace a general source rule. "
+                        "For every option or command, preserve the source behavior, scope, "
+                        "and exceptions, then add compatible details from the later target. "
                         "Use code blocks only from the source's opaque tokens.\n"
                         f"{later_patch}"
                     )
@@ -2951,6 +2969,14 @@ class RuntimeContent:
                     target_path=entry.pair.target_path.value,
                     previous_target=target_reference_bytes,
                 )
+                missing_source_links = (
+                    self._missing_full_translation_links(payload, draft)
+                    if require_source_links else ()
+                )
+                if missing_source_links:
+                    failures += (PublicationGateFailure(
+                        "translation_missing_source_link", ", ".join(missing_source_links)
+                    ),)
                 lost_links = later_links.difference(markdown_link_destinations(draft))
                 if lost_links:
                     failures += (PublicationGateFailure(

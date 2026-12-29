@@ -2373,3 +2373,21 @@ def test_thin_translation_preserves_links_from_later_target_edits(monkeypatch):
     assert "translation_removed_later_target_link" in models.calls[1].prompt
     with pytest.raises(runtime_content.QualityInputError, match="translation_removed_later_target_link"):
         content._require_localized_links(document, first.encode(), current)
+
+
+def test_thin_translation_retries_when_unchanged_source_link_is_missing(monkeypatch):
+    source = b"# Auth\n\nChoose an [authentication method](connect.md).\n"
+    current = b"# Token\n\nSee [device login](oidc.md#device).\n"
+    document = document_for(source, source_locale=Locale.EN, target=current)
+    first = "# Токен\n\nВыберите метод аутентификации.\n"
+    second = "# Токен\n\nВыберите [метод аутентификации](connect.md).\n"
+    models = ScriptedModels([first, second])
+    content = content_with(models)
+    monkeypatch.setattr(content, "_source_page_added", lambda _document: True)
+
+    _, translated = content._translate_document(document)
+
+    assert translated.translated_markdown == second
+    assert "translation_missing_source_link: connect.md" in models.calls[1].prompt
+    with pytest.raises(runtime_content.QualityInputError, match="translation_missing_source_link"):
+        content._require_localized_links(document, first.encode(), current)
